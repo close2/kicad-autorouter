@@ -1,5 +1,5 @@
 """Reading the board into a RoutingProblem through pcbnew (main thread only)."""
-from ..compat import zone_filler
+from ..compat import is_pour, zone_filler
 
 from ..compat import connected_items
 
@@ -66,7 +66,7 @@ def scoped_grid_bounds(board, options, layer_of=None):
             codes = set()
             zones_by_net: Dict[int, list] = {}
             for zone in board.Zones():
-                if not zone.GetIsRuleArea() and zone.GetNetCode() > 0:
+                if is_pour(zone) and zone.GetNetCode() > 0:
                     if any(l in layer_of for l in zone.GetLayerSet().CuStack()):
                         zones_by_net.setdefault(zone.GetNetCode(), []).append(zone)
             for sp in strays:
@@ -148,7 +148,7 @@ def protected_pour_regions(board, layer_of):
     clearance cut in an old fill to sever a power corridor. Polygon failures
     propagate rather than silently disabling an explicitly requested guard.
     """
-    zones = [z for z in board.Zones() if not z.GetIsRuleArea() and z.GetNetCode() > 0]
+    zones = [z for z in board.Zones() if is_pour(z) and z.GetNetCode() > 0]
     keepouts = rule_areas(board)
     for zone in zones:
         for lid in zone.GetLayerSet().CuStack():
@@ -924,7 +924,7 @@ def ground_plane_layers(board) -> List[int]:
         if i == 0 or i == len(stack) - 1:
             continue
         for zone in board.Zones():
-            if zone.GetIsRuleArea() or zone.GetNetCode() <= 0 or not zone.IsOnLayer(lid):
+            if not is_pour(zone) or zone.GetNetCode() <= 0 or not zone.IsOnLayer(lid):
                 continue
             if "GND" not in zone.GetNetname().upper():
                 continue
@@ -949,7 +949,7 @@ def mark_plane_layers(board, layers: List[LayerInfo]) -> None:
         return
     if area <= 0:
         return
-    zones = [z for z in board.Zones() if not z.GetIsRuleArea() and z.GetNetCode() > 0]
+    zones = [z for z in board.Zones() if is_pour(z) and z.GetNetCode() > 0]
     for layer in layers[1:-1]:
         cover: Dict[int, float] = {}
         for zone in zones:
@@ -976,7 +976,7 @@ def _plane_nets(board, layer_of: Dict[int, int]) -> Set[int]:
     the net's pads, with a via's reach of slack."""
     zones_by_net: Dict[int, list] = {}
     for zone in board.Zones():
-        if zone.GetIsRuleArea() or zone.GetNetCode() <= 0:
+        if not is_pour(zone) or zone.GetNetCode() <= 0:
             continue
         if any(l in layer_of for l in zone.GetLayerSet().CuStack()):
             zones_by_net.setdefault(zone.GetNetCode(), []).append(zone)
@@ -1153,7 +1153,7 @@ def extract(board, options: NativeOptions, status=None, *, bounds_nm=None) -> Ro
     # on other layers can be tied to the plane with a via instead of a track.
     zone_layers: Dict[int, Set[int]] = {}
     for zone in board.Zones():
-        if zone.GetIsRuleArea() or zone.GetNetCode() <= 0:
+        if not is_pour(zone) or zone.GetNetCode() <= 0:
             continue
         for lid in zone.GetLayerSet().CuStack():
             if lid in layer_of:
@@ -1180,7 +1180,7 @@ def extract(board, options: NativeOptions, status=None, *, bounds_nm=None) -> Ro
     # the pours of each plane net, to tell the pads they reach from the strays
     pour_zones: Dict[int, list] = {}
     for zone in board.Zones():
-        if not zone.GetIsRuleArea() and zone.GetNetCode() in plane_codes \
+        if is_pour(zone) and zone.GetNetCode() in plane_codes \
                 and any(l in layer_of for l in zone.GetLayerSet().CuStack()):
             pour_zones.setdefault(zone.GetNetCode(), []).append(zone)
     user_skipped: Set[int] = set()
@@ -2757,7 +2757,7 @@ def extract(board, options: NativeOptions, status=None, *, bounds_nm=None) -> Ro
 
     plane_zones: Dict[int, list] = {}
     for zone in board.Zones():
-        if not zone.GetIsRuleArea() and zone.GetNetCode() in nets:
+        if is_pour(zone) and zone.GetNetCode() in nets:
             plane_zones.setdefault(zone.GetNetCode(), []).append(zone)
 
     def _pad_exits(code: int, pos) -> List[int]:
@@ -3163,7 +3163,7 @@ def extract(board, options: NativeOptions, status=None, *, bounds_nm=None) -> Ro
             cells_here = step_cells if not nets[code].route else step_cells * 2
             cover: Dict[int, int] = {}                 # 2-D cell -> number of layers with this net's zone
             for zone in board.Zones():
-                if zone.GetIsRuleArea() or zone.GetNetCode() != code:
+                if not is_pour(zone) or zone.GetNetCode() != code:
                     continue
                 zl = {layer_of[l] for l in zone.GetLayerSet().CuStack() if l in layer_of}
                 for pts, zholes in _poly_rings(zone.Outline()):
@@ -3186,7 +3186,7 @@ def extract(board, options: NativeOptions, status=None, *, bounds_nm=None) -> Ro
     if options.shove:
         say("Reading the existing tracks as movable paths...")
         for zone in board.Zones():
-            if not zone.GetIsRuleArea() and zone.GetNetCode() in nets:
+            if is_pour(zone) and zone.GetNetCode() in nets:
                 zones_by_net.setdefault(zone.GetNetCode(), []).append(zone)
         # a plane net's tracks and vias (not this job's own pad vias) are not
         # moved either: they join its pads, to each other and to its pours,
@@ -3257,7 +3257,7 @@ def extract(board, options: NativeOptions, status=None, *, bounds_nm=None) -> Ro
         group already has: a route to that group ends where it reaches the
         pour, not at a pad somewhere inside it with a track laid across the
         fill on the way."""
-        zones = [z for z in board.Zones() if not z.GetIsRuleArea() and z.GetNetCode() == code and z.IsFilled()]
+        zones = [z for z in board.Zones() if is_pour(z) and z.GetNetCode() == code and z.IsFilled()]
         if not zones:
             return
         pad_owned: Dict[int, int] = {}
@@ -3643,7 +3643,7 @@ def extract(board, options: NativeOptions, status=None, *, bounds_nm=None) -> Ro
     # pad tie before another fanout via consumes more room. Only actual fills
     # count; an outline over a foreign island is not an electrical target.
     for code in {c for c, _ in fanout}:
-        zones = [z for z in board.Zones() if not z.GetIsRuleArea() and z.GetNetCode() == code]
+        zones = [z for z in board.Zones() if is_pour(z) and z.GetNetCode() == code]
         fills = [(lid, _main_fill(z, lid)) for z in zones for lid in z.GetLayerSet().CuStack() if lid in layer_of]
         for via in fixed_vias.get(code, ()):
             x, y = via.GetPosition().x, via.GetPosition().y

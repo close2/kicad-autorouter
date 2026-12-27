@@ -7,7 +7,7 @@ finer grid (half the pitch), at the neck width, with cheaper vias, in a run
 scoped to just those nets. That is what a designer does by hand for the last
 few stubborn connections, and what the AI assistant found by itself.
 """
-from ..compat import zone_filler, connected_items
+from ..compat import is_pour, zone_filler, connected_items
 
 import copy
 import math
@@ -755,7 +755,7 @@ def plane_pad_snapshot(board, skip_patterns=()) -> dict:
     fills join the pads now. Taken before a job lays any copper: nothing is
     refilled (a job must not change what it starts from), so a stale fill is
     what it is compared with."""
-    codes = {z.GetNetCode() for z in board.Zones() if not z.GetIsRuleArea() and z.GetNetCode() > 0}
+    codes = {z.GetNetCode() for z in board.Zones() if is_pour(z) and z.GetNetCode() > 0}
     if not codes:
         return {}
     board.BuildConnectivity()
