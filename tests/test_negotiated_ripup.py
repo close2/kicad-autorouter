@@ -427,12 +427,12 @@ class NegotiatedRipupTests(unittest.TestCase):
         for pad in pads:
             rt = router.Router(problem)
             rt.restore = [pad]
-            self.assertEqual((rt._new_outlets(0, None, None), rt.restore), (0, []))
+            self.assertEqual((rt._new_outlets(0, {}, None, None), rt.restore), (0, []))
             before = dict(rt.paths)
             self.assertEqual([path.outlet for path in before.values()], [True])
             rt._undo_rip({}, (0, 0, 0), None, None)
         rt.restore = list(pads)
-        self.assertEqual((rt._new_outlets(0, None, None), rt.restore), (1, pads[1:]))
+        self.assertEqual((rt._new_outlets(0, {}, None, None), rt.restore), (1, pads[1:]))
 
     def test_a_tie_goes_with_the_via_it_ends_on(self):
         """A plane pad tied to another pad's new via is ripped with that via
@@ -453,16 +453,45 @@ class NegotiatedRipupTests(unittest.TestCase):
         for x in range(40, 46):
             problem.via_block[20 * grid.w + x] = 1                 # the via lands beside the pad, not on it
         rt.restore = [(1, pads[0])]
-        self.assertEqual(rt._new_outlets(0, None, None), 0)
+        self.assertEqual(rt._new_outlets(0, {}, None, None), 0)
         first = next(iter(rt.paths.values()))
         (vx, vy), = first.path.vias
         problem.via_block[:] = b"\1" * grid.plane          # no second via: the other pad can only be tied
         rt.restore = [(1, pads[1])]
-        self.assertEqual(rt._new_outlets(0, None, None), 0)
+        self.assertEqual(rt._new_outlets(0, {}, None, None), 0)
         tie = rt.paths[max(rt.paths)]
         self.assertFalse(tie.path.vias)
         rt._rip([first.pid], None)
         self.assertEqual((rt.paths, sorted(rt.restore)), ({}, [(1, pad) for pad in sorted(pads)]))
+
+    def test_two_pads_do_not_hold_each_other_up(self):
+        """B's via goes; the copper left on the net is A's tie, which reached
+        the plane through B alone. B may not count that as its way there, and
+        an attempt that takes B's via must see that A is cut off too."""
+        grid = Grid(0, 0, PITCH, 60, 41, 2)
+        rules = NetRules(width=100_000, clearance=100_000, via_diameter=400_000, via_drill=200_000)
+        problem = RoutingProblem(grid, [LayerInfo(0, 0, "F.Cu", True), LayerInfo(1, 2, "B.Cu", False)],
+                                 {rules.key: grid.new_owner_map()}, bytearray(grid.plane), {}, [],
+                                 NativeOptions(pitch_mm=0.1))
+        net = problem.nets[1] = NetInfo(1, "GND", rules, route=False)
+        a, b = (grid.index(0, x, 20) for x in (20, 30))
+        for spot, x in ((a, 20), (b, 30)):
+            net.clusters.append(Cluster(cells={spot}, anchors=[(x, 20)]))
+            net.endpoints[spot] = (grid.nm_x(x), grid.nm_y(20)) * 2 + (100_000,)
+        via = RoutedPath(1, rules.width, [], [(grid.nm_x(30), grid.nm_y(20))], rules.via_diameter, rules.via_drill, pid=1)
+        tie = RoutedPath(1, rules.width, [(0, grid.nm_x(20), grid.nm_y(20), grid.nm_x(30), grid.nm_y(20))], [],
+                         rules.via_diameter, rules.via_drill, pid=2)
+        problem.existing = [
+            ExistingPath(via, [], 1, [b, grid.index(1, 30, 20)], [], pad_exits=[[b]]),
+            ExistingPath(tie, [], 0, [grid.index(0, x, 20) for x in range(20, 31)], [], pad_exits=[[a], [b]])]
+        problem.via_block[:] = b"\1" * grid.plane          # no second via
+        rt = router.Router(problem)
+        before = dict(rt.paths)
+        self.assertEqual(rt._on_plane(1, before.values(), set()), {1, 2})
+        rt._rip([1], None)
+        self.assertEqual((sorted(rt.paths), rt.restore), ([2], [(1, b)]))
+        self.assertEqual(rt._new_outlets(0, before, None, None), 2, "pad B, and A's tie with it")
+        self.assertEqual(sorted(rt.paths), [2], "no track was added")
 
 
 if __name__ == "__main__":

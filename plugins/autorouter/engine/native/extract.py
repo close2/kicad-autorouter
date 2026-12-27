@@ -3046,6 +3046,38 @@ def extract(board, options: NativeOptions, status=None, *, bounds_nm=None) -> Ro
                         goals.add(grid.index(li, cx, cy))
         return goals
 
+    def _via_goals(code: int, pos, pl, exits: List[int]) -> None:
+        """Where the pad's via may land. An empty set is kept: no spot near
+        the pad is on the plane, and the router must not take any there."""
+        goals = _plane_goals(code, pos, pl)
+        far_goals = (_plane_goals(code, pos, pl, reach_nm=fanout_reach, outer_only=True)
+                     if fanout_reach > 3_000_000 else set())
+        for exit_cell in exits:
+            fanout_goals[exit_cell] = goals
+            if far_goals:
+                fanout_far_goals[exit_cell] = far_goals
+
+    def _array_spots(pad, exit_cell: int, own_cells) -> None:
+        """An exposed pad: 2x2 vias at its quarter points."""
+        bb = pad.GetBoundingBox()
+        if pad.GetAttribute() == pcbnew.PAD_ATTRIB_SMD and min(bb.GetWidth(), bb.GetHeight()) >= EP_ARRAY_MIN_NM:
+            cxm, cym = bb.GetCenter().x, bb.GetCenter().y
+            qx, qy = bb.GetWidth() // 4, bb.GetHeight() // 4
+            fanout_array_cells[exit_cell] = set(own_cells)
+            fanout_array[exit_cell] = [(grid.cell_x(cxm + sx * qx), grid.cell_y(cym + sy * qy))
+                                       for sx in (-1, 1) for sy in (-1, 1)]
+
+    def _lands_on_plane(code: int, vias) -> bool:
+        """Is one of these vias where the net's pour can lie on some layer?"""
+        for z in plane_zones.get(code, ()):
+            for lid in z.GetLayerSet().CuStack():
+                area = _pour_area(z, lid) if lid in layer_of else None
+                for x, y in vias:
+                    if area is False and _zone_covers(z, x, y) \
+                            or area and area.Contains(pcbnew.VECTOR2I(int(x), int(y))):
+                        return True
+        return False
+
     if job_items and not options.fanout_vias and zone_layers:
         # pads whose via from an earlier pass may be ripped up in this one:
         # the router drops the via again right after, from these exits
@@ -3057,10 +3089,10 @@ def extract(board, options: NativeOptions, status=None, *, bounds_nm=None) -> Ro
                 continue
             if len(exits) > 1:
                 fanout_alt[exits[0]] = exits[1:]
-            goals = _plane_goals(code, pos, pl)
-            if goals:
-                for e in exits:
-                    fanout_goals[e] = goals
+            if _beside_exposed_pad(pad, code):
+                fanout_tie_only.add(exits[0])
+            _array_spots(pad, exits[0], own_cells)
+            _via_goals(code, pos, pl, exits)
     if options.fanout_vias and zone_layers:
         for pad, code, pl, pos, own_cells, centre in pending:
             if code not in zone_layers or code not in nets:
@@ -3128,23 +3160,10 @@ def extract(board, options: NativeOptions, status=None, *, bounds_nm=None) -> Ro
                 fanout.append((code, exits[0]))
                 if _beside_exposed_pad(pad, code):
                     fanout_tie_only.add(exits[0])
-                bb = pad.GetBoundingBox()
-                if pad.GetAttribute() == pcbnew.PAD_ATTRIB_SMD and min(bb.GetWidth(), bb.GetHeight()) >= EP_ARRAY_MIN_NM:
-                    # an exposed pad: 2x2 vias at its quarter points
-                    cxm, cym = bb.GetCenter().x, bb.GetCenter().y
-                    qx, qy = bb.GetWidth() // 4, bb.GetHeight() // 4
-                    fanout_array_cells[exits[0]] = set(own_cells)
-                    fanout_array[exits[0]] = [(grid.cell_x(cxm + sx * qx), grid.cell_y(cym + sy * qy))
-                                              for sx in (-1, 1) for sy in (-1, 1)]
+                _array_spots(pad, exits[0], own_cells)
                 if len(exits) > 1:
                     fanout_alt[exits[0]] = exits[1:]
-                goals = _plane_goals(code, pos, pl)
-                far_goals = (_plane_goals(code, pos, pl, reach_nm=fanout_reach, outer_only=True)
-                             if fanout_reach > 3_000_000 else set())
-                for exit_cell in exits:
-                    fanout_goals[exit_cell] = goals
-                    if far_goals:
-                        fanout_far_goals[exit_cell] = far_goals
+                _via_goals(code, pos, pl, exits)
 
     # Via stitching candidates: for unrouted pour nets whose zones span two or
     # more layers (ground), a grid of points inside the zone outlines on at
@@ -3493,7 +3512,8 @@ def extract(board, options: NativeOptions, status=None, *, bounds_nm=None) -> Ro
             pad_exits = [_pad_exits(code, pads[i].GetPosition()) for i in sorted(piece["pads"])]
             existing.append(ExistingPath(rp, list(zip(touched, touched[1:])), touched[0] if touched else -1,
                                          cells, piece["items"], [e for e in pad_exits if e],
-                                         set(piece.get("fixed_contacts", ()))))
+                                         set(piece.get("fixed_contacts", ())),
+                                         net.route or _lands_on_plane(code, piece["vias"])))
         if len(net.clusters) < 2:
             continue
 
