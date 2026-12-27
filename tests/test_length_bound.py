@@ -9,8 +9,10 @@ from pathlib import Path
 os.environ.setdefault("KICAD_AUTOROUTER_NO_REGISTER", "1")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins"))
 
-from autorouter.engine.native import astar  # noqa: E402
+from autorouter.engine.native import astar, router  # noqa: E402
 from autorouter.engine.native.grid import BLOCKED, Grid  # noqa: E402
+from autorouter.engine.native.problem import (  # noqa: E402
+    Cluster, Connection, LayerInfo, NativeOptions, NetInfo, NetRules, RoutingProblem)
 
 SIZE = 40
 
@@ -59,4 +61,30 @@ for _ in range(300):
         refused += none is None
         saved += free_work - none_work
 assert found > 100 and refused > 20 and saved > 0
+
+# the router: a wall on each layer forces a via route; the only flat way is a
+# long detour round the walls' far ends, and the retry does not wander there
+grid = Grid(0, 0, 100_000, 60, 160, 2)
+rules = NetRules(width=200_000, clearance=150_000, via_diameter=500_000, via_drill=250_000)
+own = grid.new_owner_map()
+for layer, x in ((0, 20), (1, 35)):
+    grid.mark(own, [grid.index(layer, x, y) for y in range(155)], BLOCKED)
+problem = RoutingProblem(grid, [LayerInfo(0, 0, "F.Cu", True), LayerInfo(1, 2, "B.Cu", False)],
+                         {rules.key: own}, bytearray(grid.plane), {}, [], NativeOptions(pitch_mm=0.1))
+net = NetInfo(1, "N", rules)
+net.clusters = [Cluster(cells={grid.index(la, x, 15) for la in (0, 1)}, anchors=[(x, 15)]) for x in (5, 50)]
+problem.nets[1] = net
+conn = Connection(1, 0, 1, 45)
+rt = router.Router(problem)
+cells = rt._search(conn, 10, 50_000, False, None)
+assert cells and len({c // grid.plane for c in cells}) == 2, "a route with a via"
+before = rt.search_outcomes[(1, 0, 1)]["expansions"]
+assert rt._flat_route(conn, cells, 50_000, None) == cells, "the detour is no replacement"
+record = rt.search_outcomes[(1, 0, 1)]
+assert record["outcome"] == "found", "the via route stands, and so does its outcome"
+bounded = record["expansions"] - before
+router.astar._length_bound = lambda *args: lambda cell: True
+rt._flat_route(conn, cells, 50_000, None)
+free = rt.search_outcomes[(1, 0, 1)]["expansions"] - before - bounded
+assert 0 < bounded < free * 0.8, f"the flat retry is bounded: {bounded} of {free} expansions"
 print(f"test_length_bound: {found} bounded searches kept their path, {refused} hopeless ones stopped early")

@@ -796,13 +796,13 @@ class Router:
         net = self.p.nets[conn.net]
         return (conn.width or net.rules.width, net.rules.clearance)
 
-    def _record_search(self, conn, outcome=None):
+    def _record_search(self, conn, outcome=None, keep=False):
         key = (conn.net, min(conn.a, conn.b), max(conn.a, conn.b))
         old = self.search_outcomes.get(key, {})
         self.search_outcomes[key] = {
             "attempts": old.get("attempts", 0) + 1,
             "expansions": old.get("expansions", 0) + (0 if outcome else astar.LAST["expansions"]),
-            "outcome": outcome or astar.LAST.get("outcome", "unknown"),
+            "outcome": outcome or (keep and old.get("outcome")) or astar.LAST.get("outcome", "unknown"),
         }
 
     def _search(self, conn: Connection, via_cost: int, cap: int, soft: bool, cancelled,
@@ -867,7 +867,9 @@ class Router:
                            site_guard=self.p.site_guard, relief=self.p.plane_relief.get(net.code),
                            via_owners=self.p.owners.get((net.rules.via_diameter, net.rules.clearance)),
                            min_via_spacing=net.rules.via_drill+self.p.hole_to_hole+self.p.safety, **kwargs)
-        self._record_search(conn)
+        # a flat retry (one layer) that finds nothing leaves the via route it
+        # would have replaced: the connection's outcome is still that route's
+        self._record_search(conn, keep=only_layer is not None)
         return cells
 
     def _ringed(self, key, net, layer: Optional[int] = None) -> bool:

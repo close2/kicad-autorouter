@@ -416,8 +416,9 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
     those cells, even in a rip-up search.
     `max_length` (cells, a diagonal step counting sqrt(2); 0: none) is the
     longest path the caller would accept: a cell whose straight distances to
-    the sources and to the goals already add up to more is not expanded. No
-    acceptable path runs through one, so none is lost.
+    the sources and to the goals already add up to more is not expanded, as
+    no acceptable path runs through one. (The path returned may still be a
+    little longer: the caller checks.)
     """
     TOTALS["searches"] += 1
     if not goals:
