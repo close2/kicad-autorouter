@@ -3361,6 +3361,7 @@ class Router:
                     continue
                 attempt = budget(2)
                 cells = self._search(conn, opts.via_cost, opts.max_expansions * 2, True, attempt)
+                blockers = sorted(self._blockers(conn, cells)) if cells else []
                 if not cells and self.restore_possible and not stop():
                     # walled in by the plane nets' pad vias (a decoupling via in
                     # the only corridor): a designer moves the via, so may the
@@ -3368,6 +3369,8 @@ class Router:
                     self._rip_planes = True
                     try:
                         cells = self._search(conn, opts.via_cost, opts.max_expansions * 2, True, attempt)
+                        # (named while plane vias count as movable, as they did for this search)
+                        blockers = sorted(self._blockers(conn, cells)) if cells else []
                     finally:
                         self._rip_planes = False
                 if not cells:
@@ -3376,7 +3379,6 @@ class Router:
                               f"(expansions {astar.LAST['expansions']}, capped {astar.LAST['capped']})", flush=True)
                     still.append(conn)
                     continue
-                blockers = sorted(self._blockers(conn, cells))
                 if _DEBUG:
                     names = [f"{self.p.nets[self.paths[b].conn.net].name}{'*' if self.paths[b].existing else ''}"
                              for b in blockers]

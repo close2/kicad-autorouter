@@ -14,10 +14,12 @@ from autorouter.engine.native.grid import BLOCKED, Grid  # noqa: E402
 from autorouter.engine.native.problem import (  # noqa: E402
     Cluster,
     Connection,
+    ExistingPath,
     LayerInfo,
     NativeOptions,
     NetInfo,
     NetRules,
+    RoutedPath,
     RoutingProblem,
 )
 
@@ -352,6 +354,37 @@ class NegotiatedRipupTests(unittest.TestCase):
                         rules.clearance,
                         f"gap {gap:.1f} nm < {rules.clearance} nm between {seg} and {pseg}",
                     )
+
+    def test_plane_via_in_the_only_corridor_is_ripped(self):
+        """The second soft search may cross a plane net's movable pad via; the
+        via must then be named as a blocker and ripped, or the search is for
+        nothing and the walled-in signal stays open."""
+        grid = Grid(0, 0, PITCH, 60, 41, 2)
+        rules = NetRules(width=100_000, clearance=100_000, via_diameter=400_000, via_drill=200_000)
+        own = grid.new_owner_map()
+        opts = NativeOptions(pitch_mm=0.1, allow_vias=False, rip_up=True, rip_rounds=3, flat_first=False,
+                             direct_links=False, max_expansions=50_000)
+        problem = RoutingProblem(grid, [LayerInfo(0, 0, "F.Cu", True, True, 0), LayerInfo(1, 2, "B.Cu", True, True, 0)],
+                                 {rules.key: own}, bytearray(grid.plane), {}, [], opts)
+        for y in range(41):
+            if not 18 <= y <= 22:
+                for layer in (0, 1):
+                    own[grid.index(layer, 30, y)] = BLOCKED
+        spot = grid.index(0, 30, 20)
+        gnd = NetInfo(1, "GND", rules, route=False)
+        gnd.clusters = [Cluster(cells={spot}, anchors=[(30, 20)])]
+        gnd.endpoints[spot] = (grid.nm_x(30), grid.nm_y(20), grid.nm_x(30), grid.nm_y(20), 100_000)
+        start, end = grid.index(0, 5, 20), grid.index(0, 55, 20)
+        sig = NetInfo(2, "SIG", rules)
+        sig.clusters = [Cluster(cells={start}, anchors=[(5, 20)]), Cluster(cells={end}, anchors=[(55, 20)])]
+        own[start] = own[end] = 2
+        problem.nets = {1: gnd, 2: sig}
+        via = RoutedPath(1, rules.width, [], [(grid.nm_x(30), grid.nm_y(20))], rules.via_diameter, rules.via_drill, pid=1)
+        problem.existing = [ExistingPath(via, [], 0, [spot], [], pad_exits=[[spot]])]
+        problem.connections = [Connection(2, 0, 1, 50)]
+        removed = []
+        result = router.Router(problem).run(on_remove=removed.append)
+        self.assertEqual((result.routed, len(result.failed), removed), (1, 0, [1]))
 
 
 if __name__ == "__main__":

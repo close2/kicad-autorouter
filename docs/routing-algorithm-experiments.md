@@ -13,13 +13,13 @@ All deterministic benchmarks run with `KICAD_AUTOROUTER_NO_REGISTER=1` and `KICA
 - **TritonRoute (OpenROAD Detailed Router)** — A. B. Kahng, L. Wang, and B. Xu, *"TritonRoute: The Open-Source Detailed Router,"* IEEE TCAD 40(3), 2021. DOI: [10.1109/TCAD.2020.3003234](https://doi.org/10.1109/TCAD.2020.3003234), code: [The-OpenROAD-Project/OpenROAD/src/drt](https://github.com/The-OpenROAD-Project/OpenROAD/tree/master/src/drt).
   - Multi-layer preferred-direction / wrong-way cost modeling, via transition penalties, and localized search-and-repair rip-up around congested pin access regions.
 - **CUGR (3D Routability-Driven Global Routing)** — J. Liu, C.-W. Pui, F. Wang, and E. F. Y. Young, *"CUGR: Detailed-Routability-Driven 3D Global Routing with Probabilistic Resource Model,"* Proc. DAC 2020. DOI: [10.1109/DAC18072.2020.9218646](https://doi.org/10.1109/DAC18072.2020.9218646), code: [cuhk-eda/cu-gr](https://github.com/cuhk-eda/cu-gr).
-- **FastRoute 4.0** — M. Pan and C. Chu, *"FastRoute 4.0: Global Router with Efficient Via Minimization,"* Proc. ASP-DAC 2009. DOI: [10.1109/ASPDAC.2009.4796489](https://doi.org/10.1109/ASPDAC.2009.4796489).
+- **FastRoute 4.0** — Y. Xu, Y. Zhang, and C. Chu, *"FastRoute 4.0: Global Router with Efficient Via Minimization,"* Proc. ASP-DAC 2009. DOI: [10.1109/ASPDAC.2009.4796542](https://doi.org/10.1109/ASPDAC.2009.4796542).
 - **PCB Autorouters**:
   - [FreeRouting](https://github.com/freerouting/freerouting) (shape-based push-and-shove PCB autorouter).
   - [OrthoRoute](https://github.com/bbenchoff/OrthoRoute) (GPU-accelerated PathFinder Manhattan-lattice PCB autorouter for KiCad).
 - **Dense PCB Escape Routing**:
   - T. Yan and M. D. F. Wong, *"A Correct Network Flow Model for Escape Routing,"* Proc. DAC 2009. DOI: [10.1145/1629911.1630001](https://doi.org/10.1145/1629911.1630001).
-  - H. Kong, T. Yan, and M. D. F. Wong, *"Optimal Simultaneous Pin Assignment and Escape Routing for Dense PCBs,"* ACM TODAES 16(3), 2011. DOI: [10.1145/1970353.1970359](https://doi.org/10.1145/1970353.1970359).
+  - H. Kong, T. Yan, and M. D. F. Wong, *"Optimal Simultaneous Pin Assignment and Escape Routing for Dense PCBs,"* Proc. ASP-DAC 2010. DOI: [10.1109/ASPDAC.2010.5419881](https://doi.org/10.1109/ASPDAC.2010.5419881).
 - **Upstream Issue Context**: [hulryung/kicad-autorouter#56](https://github.com/hulryung/kicad-autorouter/issues/56) (scoped single-net routing budget / enclosed-outlet escape contention).
 
 ## 2. Exact Admissible & Consistent 3D Anisotropic Heuristic

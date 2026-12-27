@@ -625,7 +625,8 @@ def snap_tiny_joins(board, items, tiny: int = 100_000, reach: int = 100_000) -> 
     segment is cut where a short 45-degree join from that end meets it. Every
     end moves by at most `reach`, along the segment's own line. A piece lying
     wholly inside one pad of its net is simply removed. Only the run's own
-    tracks are touched. Returns how many pieces were fixed."""
+    tracks are touched, and only where the moved segments keep their
+    clearance. Returns how many pieces were fixed."""
     uid = lambda item: str(item.m_Uuid.AsString())
     own = {uid(t) for t in items if t.GetClass() == "PCB_TRACK"}
     if not own:
@@ -644,6 +645,22 @@ def snap_tiny_joins(board, items, tiny: int = 100_000, reach: int = 100_000) -> 
     def off45(t):
         s, e = t.GetStart(), t.GetEnd()
         return seg_len(t) >= 1000 and not _is45(e.x - s.x, e.y - s.y)
+
+    room = [None]
+
+    def keeps_clear(track, pts):
+        """The segments as they would lie, against every other net's copper."""
+        if room[0] is None:
+            from . import tuning
+            room[0] = tuning._Room(board)
+        lid, code = track.GetLayer(), track.GetNetCode()
+        try:
+            clr = int(track.GetOwnClearance(lid))
+        except Exception:
+            clr = 0
+        # 500 nm: the DRC's own epsilon (tracks laid at exactly the clearance)
+        return room[0].clear(lid, [(int(round(x)), int(round(y))) for x, y in pts], track.GetWidth(), code,
+                             max(clr, room[0].min_clr, room[0].net_clearance(code)), skip=room[0].own_items(lid, code), slack=500)
 
     fixed = 0
     tried = set()
@@ -729,14 +746,18 @@ def snap_tiny_joins(board, items, tiny: int = 100_000, reach: int = 100_000) -> 
             t = tracks[k]
             st = t.GetStart()
             pt = pcbnew.VECTOR2I(int(round(x[0])), int(round(x[1])))
+            room[0].forget(t)
             if (st.x, st.y) == node:
                 t.SetStart(pt)
             else:
                 t.SetEnd(pt)
+            room[0].remember(t)
 
         def drop(keys):
             for k in keys:
                 t = tracks[k]
+                if room[0] is not None:
+                    room[0].forget(t)
                 board.Remove(t)
                 t.thisown = 0
                 _REMOVED.append(t)
@@ -747,7 +768,8 @@ def snap_tiny_joins(board, items, tiny: int = 100_000, reach: int = 100_000) -> 
             x = _line_cross(pa, unit(fa, pa), pb, unit(fb, pb))
             if (x is not None and math.hypot(x[0] - pa[0], x[1] - pa[1]) <= reach
                     and math.hypot(x[0] - pb[0], x[1] - pb[1]) <= reach
-                    and keeps_way(fa, pa, x) and keeps_way(fb, pb, x) and obtuse(x, fa, fb)):
+                    and keeps_way(fa, pa, x) and keeps_way(fb, pb, x) and obtuse(x, fa, fb)
+                    and keeps_clear(tracks[ka], [fa, x]) and keeps_clear(tracks[kb], [x, fb])):
                 move_end(ka, pa, x)
                 move_end(kb, pb, x)
                 drop(chain)
@@ -771,7 +793,8 @@ def snap_tiny_joins(board, items, tiny: int = 100_000, reach: int = 100_000) -> 
                     if t_along > 1000 and not obtuse(x, fixed_pt, f):
                         continue
                     score = math.hypot(x[0] - node[0], x[1] - node[1])
-                    if best is None or score < best[0]:
+                    if (best is None or score < best[0]) and keeps_clear(tracks[k], [f, x]) \
+                            and keeps_clear(seg, [x, fixed_pt]):
                         best = (score, x, t_along)
                 if best is None:
                     continue
@@ -779,8 +802,10 @@ def snap_tiny_joins(board, items, tiny: int = 100_000, reach: int = 100_000) -> 
                 move_end(k, node, x)
                 keep = tracks[chain[0]]
                 if t_along > 1000:
+                    room[0].forget(keep)
                     keep.SetStart(pcbnew.VECTOR2I(int(fixed_pt[0]), int(fixed_pt[1])))
                     keep.SetEnd(pcbnew.VECTOR2I(int(round(x[0])), int(round(x[1]))))
+                    room[0].remember(keep)
                     drop(chain[1:])
                 else:
                     move_end(k, (int(round(x[0])), int(round(x[1]))), fixed_pt)

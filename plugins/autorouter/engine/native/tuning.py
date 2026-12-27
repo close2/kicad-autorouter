@@ -18,6 +18,7 @@ import pcbnew
 
 CHAMFER_LOSS = 8 - 4 * math.sqrt(2)          # per bump: 2A - CHAMFER_LOSS * c is the length it adds
 FILLET_LOSS = 8 - 2 * math.pi                # the same with each corner an arc of radius c
+ARC_BULGE = 1 - math.cos(math.pi / 8)        # a fillet past its two chords, per unit of radius
 MIN_FILLET = 20_000                          # smaller corners stay chamfered (an arc would be degenerate)
 ROUNDED = True                               # module default; tune(rounded=...) sets it per run
 _REMOVED: list = []                           # detached items when callers omit removed_sink
@@ -187,6 +188,7 @@ class _Room:
         # laid at the net-class clearance next to an HV net sat 0.37 mm from
         # it under a 0.6 mm rule
         self.rules = None
+        self._net_clearances: Dict[int, int] = {}
         self._rule_items: Dict[Tuple[int, str, str], object] = {}
         try:
             from . import dru
@@ -269,8 +271,30 @@ class _Room:
     def remember(self, item):
         self._add(item, [item.GetLayer()])
 
-    def clear(self, lid: int, pts: List[Tuple[int, int]], width: int, code: int, clr: int, skip=()) -> bool:
-        """Is the polyline pts (width wide) clear of everything at clr?"""
+    def net_clearance(self, code: int) -> int:
+        """The net class clearance. (GetOwnClearance reads 0 on a board that
+        has no DRC engine yet, as in a headless run.)"""
+        got = self._net_clearances.get(code)
+        if got is None:
+            got = 0
+            net = self.board.FindNet(code) if code > 0 else None
+            if net is not None:
+                try:
+                    settings = self.board.GetDesignSettings().m_NetSettings
+                    got = int(settings.GetEffectiveNetClass(net.GetNetname()).GetClearance())
+                except Exception:
+                    pass
+            self._net_clearances[code] = got
+        return got
+
+    def own_items(self, lid: int, code: int) -> list:
+        """The net's own copper on a layer (for clear's skip)."""
+        return [item for _, item, net, _ in self.items.get(lid, []) if net == code]
+
+    def clear(self, lid: int, pts: List[Tuple[int, int]], width: int, code: int, clr: int, skip=(),
+              slack: int = 0) -> bool:
+        """Is the polyline pts (width wide) clear of everything at clr (less
+        slack: copper laid at exactly the clearance passes)?"""
         segs = [pcbnew.SHAPE_SEGMENT(pcbnew.VECTOR2I(*pts[i]), pcbnew.VECTOR2I(*pts[i + 1]), width)
                 for i in range(len(pts) - 1)]
         xs = [p[0] for p in pts]
@@ -306,7 +330,8 @@ class _Room:
                     need = max(clr, int(item.GetOwnClearance(lid)))
                 except Exception:
                     pass
-                need = max(need, self._rule_clearance(code, item, net, lid))
+                need = max(need, self.net_clearance(net), self._rule_clearance(code, item, net, lid))
+            need = max(0, need - slack)
             for s in segs:
                 try:
                     if shape.Collide(s, need):
@@ -516,20 +541,25 @@ def _slots(room: _Room, track, p: float, amin: float, amax_cap: float, clr: int,
     x0 = margin + p / 4
     lid = track.GetLayer()
     code = track.GetNetCode()
+
+    def fits(a: float, nx: float, ny: float) -> bool:
+        c = _extra(a, p)[1]
+        # a fillet is checked as two chords; the arc drawn bulges past them
+        bulge = int(math.ceil(c * ARC_BULGE)) if _rounded(c) else 0
+        return room.clear(lid, _bump(ax, ay, ux, uy, nx, ny, x0, p, a, c), w + 2 * bulge, code, clr,
+                          skip=tuple(track.members))
     k = 0
     while x0 + p + p / 4 <= length - margin:
         for side in (1, -1):
             nx, ny = -uy * side, ux * side
             lo, hi = 0.0, amax_cap
             # the tallest amplitude whose bump is clear (bisection, 6 steps)
-            if not room.clear(lid, _bump(ax, ay, ux, uy, nx, ny, x0, p, amin, _extra(amin, p)[1]), w, code, clr,
-                              skip=tuple(track.members)):
+            if not fits(amin, nx, ny):
                 continue
             lo = amin
             for _ in range(6):
                 mid = (lo + hi) / 2
-                if room.clear(lid, _bump(ax, ay, ux, uy, nx, ny, x0, p, mid, _extra(mid, p)[1]), w, code, clr,
-                              skip=tuple(track.members)):
+                if fits(mid, nx, ny):
                     lo = mid
                 else:
                     hi = mid
