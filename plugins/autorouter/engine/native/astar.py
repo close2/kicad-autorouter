@@ -137,62 +137,35 @@ def _spaced_route(args, kwargs, spacing):
     return None
 
 
-def _route(grid: Grid, owners, via_block: bytearray, net: int,
-          sources: Iterable[int], goals: Set[int], anchors: Sequence[Tuple[int, int]],
-          horizontal: Sequence[bool], via_cost: int, allow_vias: bool, via_reach: int,
-          max_expansions: int, turn_cost: int = 2,
-          cancelled=None, routed=None, rippable=None, rip_penalty: int = 0,
-          also_ok: int = 0, source_costs=None, routable=None,
-          neck_owners=None, neck_region=None, neck_routed=None, fixed=None, neck_fixed=None, sites_done=None,
-          via_guard=None, lane_guard=None,
-          history=None, via_lead: int = 0, lead_from=None, layer_extra=None,
-          via_goals_only: bool = False, goal_bounds=None, site_guard=None, via_owners=None,
-          relief=None, relief_share: int = 4) -> Optional[List[int]]:
-    """The cell path (grid indices, source to goal) or None.
+def _build_heuristic(
+    grid: Grid,
+    sources: Sequence[int],
+    goals: Set[int],
+    raw_anchors: Sequence[Tuple[int, int]],
+    horizontal: Sequence[bool],
+    via_cost: int,
+    allow_vias: bool,
+    routable: Sequence[bool],
+    layer_extra: Sequence[int],
+    relief: Optional[Sequence[Tuple[int, int, int, int]]] = None,
+    relief_share: int = 4,
+    via_goals_only: bool = False,
+    goal_bounds: Optional[Tuple[int, int, int, int]] = None,
+):
+    """Build exact admissible and consistent 3D anisotropic heuristic closures.
 
-    With `routed` (cell -> path id of routed copper, 0 for none) and
-    `rippable(pid)`, cells of other paths that may be ripped up are passable
-    at rip_penalty per cell: the result then says which paths are in the way.
-    `history` (cell -> extra cost) is what earlier rip-ups learnt about
-    contested cells: a route pays it so two nets stop fighting over one spot.
-    `via_lead` keeps vias at least that many cells from the goals and from
-    `lead_from` (a cell, or a pair of cells for the stretch between them; the
-    first source when not given): a coupled pair needs a straight lead to
-    flare out to its vias.
-    `via_goals_only` permits a layer change only directly into a goal cell:
-    a pad-to-plane fanout writes no tracks on the destination layer.
-    `layer_extra` (per layer, per straight cell) is the surcharge for running
-    on that layer (another net's plane); a diagonal pays it scaled like its step.
-    `relief` (cell boxes) are spots where `layer_extra` is cut to a
-    `relief_share`-th: beside a dense-row connector's outward pair fans, a
-    pin those fans wall in on the outer layers passes under them on the
-    plane layer.
-    `via_owners` optionally supplies obstacles inflated by the via diameter.
-    Hard searches check its centre on every layer, avoiding a second radius
-    rounding; soft searches retain the track-map checks for rip-up ownership.
-    `site_guard` (cell -> net whose pin via site it is) keeps other nets off
-    those cells, even in a rip-up search.
+    Returns ``(h_layer_fns, h_2d, goal_layers, can_via)``.
     """
-    TOTALS["searches"] += 1
-    if not goals:
-        return None
     w, plane, nlayers = grid.w, grid.plane, grid.layers
-    sources = list(sources)
     via_step = via_cost * STRAIGHT
     eff_via = via_step if via_step > 0 else 0
     can_via = bool(allow_vias and nlayers > 1)
-    soft = routed is not None and rippable is not None
-    routable = list(routable) if routable is not None else [True] * nlayers
-    raw_anchors = list(anchors)
-    layer_extra = list(layer_extra) if layer_extra and any(layer_extra) else [0] * nlayers
     diag_extra = [(e * DIAGONAL + STRAIGHT // 2) // STRAIGHT for e in layer_extra]
-    relief = list(relief) if relief and any(layer_extra) else None
-    if relief:
+    has_relief = bool(relief and any(layer_extra))
+    if has_relief:
         relief_extra = [e // relief_share for e in layer_extra]
         relief_diag = [(e * DIAGONAL + STRAIGHT // 2) // STRAIGHT for e in relief_extra]
 
-    # Exact admissible and consistent 3D layer-transition + anisotropic
-    # preferred-direction + uniform layer_extra lower bound.
     goal_layers = [False] * nlayers
     for g_idx in goals:
         goal_layers[g_idx // plane] = True
@@ -204,10 +177,10 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
     dx_layer: List[int] = []
     dy_layer: List[int] = []
     for l_idx in range(nlayers):
-        min_e = relief_extra[l_idx] if relief else layer_extra[l_idx]
+        min_e = relief_extra[l_idx] if has_relief else layer_extra[l_idx]
         if min_e < 0:
             min_e = 0
-        min_de = relief_diag[l_idx] if relief else diag_extra[l_idx]
+        min_de = relief_diag[l_idx] if has_relief else diag_extra[l_idx]
         if min_de < 0:
             min_de = 0
         s_c = STRAIGHT + min_e
@@ -233,20 +206,17 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
     dx_glob = d_glob - x_glob
     dy_glob = d_glob - y_glob
 
+    g_min_x = g_min_y = 0
+    g_step_x = g_step_y = 1
+
     def _pack_target(pts: Set[Tuple[int, int]]):
         if len(pts) == 1:
             return ("pt", next(iter(pts)))
         if len(pts) <= 16:
             return ("pts", tuple(pts))
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
-        min_x, max_x = min(xs), max(xs)
-        min_y, max_y = min(ys), max(ys)
-        step_x = max(1, (max_x - min_x + 4) // 4)
-        step_y = max(1, (max_y - min_y + 4) // 4)
         buckets: Dict[Tuple[int, int], List[int]] = {}
         for px, py in pts:
-            key = ((px - min_x) // step_x, (py - min_y) // step_y)
+            key = ((px - g_min_x) // g_step_x, (py - g_min_y) // g_step_y)
             box = buckets.get(key)
             if box is None:
                 buckets[key] = [px, py, px, py]
@@ -260,13 +230,13 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
                 elif py > box[3]:
                     box[3] = py
         if len(buckets) == 1:
-            return ("box", (min_x, min_y, max_x, max_y))
+            b0 = next(iter(buckets.values()))
+            return ("box", (b0[0], b0[1], b0[2], b0[3]))
         return ("boxes", tuple((b[0], b[1], b[2], b[3]) for b in buckets.values()))
 
-    h_is_bounds = goal_bounds is not None
     per_layer_targets: Optional[List[Optional[Tuple[str, tuple]]]] = None
     global_target: Tuple[str, tuple]
-    if h_is_bounds:
+    if goal_bounds is not None:
         global_target = ("box", tuple(goal_bounds))
     else:
         g_by_layer: List[Set[Tuple[int, int]]] = [set() for _ in range(nlayers)]
@@ -286,14 +256,22 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
         if is_source_proxy:
             global_target = ("pt", raw_anchors[0]) if len(raw_anchors) == 1 else ("pts", tuple(raw_anchors))
         else:
+            # Reuse one shared global 4x4 partition grid across all_g and every
+            # g_by_layer[l_idx] so each layer's sub-boxes stay a subset of the
+            # global sub-boxes, guaranteeing cross-layer via consistency.
+            if len(all_g) > 16:
+                xs_all = [p[0] for p in all_g]
+                ys_all = [p[1] for p in all_g]
+                g_min_x, g_max_x = min(xs_all), max(xs_all)
+                g_min_y, g_max_y = min(ys_all), max(ys_all)
+                g_step_x = max(1, (g_max_x - g_min_x + 4) // 4)
+                g_step_y = max(1, (g_max_y - g_min_y + 4) // 4)
             per_layer_targets = [
                 _pack_target(g_by_layer[l_idx]) if g_by_layer[l_idx] else None
                 for l_idx in range(nlayers)
             ]
             global_target = _pack_target(all_g)
 
-    # Minimum via penalty added when leaving a layer (or taking a 2-via
-    # orthogonal-layer detour from a single goal layer).
     via_cap_on_goal = (0 if (not can_via or (via_goals_only and num_goal_layers == 1))
                        else (eff_via if num_goal_layers > 1 else 2 * eff_via))
     use_via_cap = not (not can_via or (via_goals_only and num_goal_layers == 1))
@@ -369,6 +347,68 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
                 h_layer_fns.append(_h_goal)
 
     h_2d = _make_dist(global_target, STRAIGHT, STRAIGHT, DIAGONAL - STRAIGHT, DIAGONAL - STRAIGHT)
+    return h_layer_fns, h_2d, goal_layers, can_via
+
+
+def _route(grid: Grid, owners, via_block: bytearray, net: int,
+          sources: Iterable[int], goals: Set[int], anchors: Sequence[Tuple[int, int]],
+          horizontal: Sequence[bool], via_cost: int, allow_vias: bool, via_reach: int,
+          max_expansions: int, turn_cost: int = 2,
+          cancelled=None, routed=None, rippable=None, rip_penalty: int = 0,
+          also_ok: int = 0, source_costs=None, routable=None,
+          neck_owners=None, neck_region=None, neck_routed=None, fixed=None, neck_fixed=None, sites_done=None,
+          via_guard=None, lane_guard=None,
+          history=None, via_lead: int = 0, lead_from=None, layer_extra=None,
+          via_goals_only: bool = False, goal_bounds=None, site_guard=None, via_owners=None,
+          relief=None, relief_share: int = 4) -> Optional[List[int]]:
+    """The cell path (grid indices, source to goal) or None.
+
+    With `routed` (cell -> path id of routed copper, 0 for none) and
+    `rippable(pid)`, cells of other paths that may be ripped up are passable
+    at rip_penalty per cell: the result then says which paths are in the way.
+    `history` (cell -> extra cost) is what earlier rip-ups learnt about
+    contested cells: a route pays it so two nets stop fighting over one spot.
+    `via_lead` keeps vias at least that many cells from the goals and from
+    `lead_from` (a cell, or a pair of cells for the stretch between them; the
+    first source when not given): a coupled pair needs a straight lead to
+    flare out to its vias.
+    `via_goals_only` permits a layer change only directly into a goal cell:
+    a pad-to-plane fanout writes no tracks on the destination layer.
+    `layer_extra` (per layer, per straight cell) is the surcharge for running
+    on that layer (another net's plane); a diagonal pays it scaled like its step.
+    `relief` (cell boxes) are spots where `layer_extra` is cut to a
+    `relief_share`-th: beside a dense-row connector's outward pair fans, a
+    pin those fans wall in on the outer layers passes under them on the
+    plane layer.
+    `via_owners` optionally supplies obstacles inflated by the via diameter.
+    Hard searches check its centre on every layer, avoiding a second radius
+    rounding; soft searches retain the track-map checks for rip-up ownership.
+    `site_guard` (cell -> net whose pin via site it is) keeps other nets off
+    those cells, even in a rip-up search.
+    """
+    TOTALS["searches"] += 1
+    if not goals:
+        return None
+    w, plane, nlayers = grid.w, grid.plane, grid.layers
+    sources = list(sources)
+    via_step = via_cost * STRAIGHT
+    eff_via = via_step if via_step > 0 else 0
+    can_via = bool(allow_vias and nlayers > 1)
+    soft = routed is not None and rippable is not None
+    routable = list(routable) if routable is not None else [True] * nlayers
+    raw_anchors = list(anchors)
+    layer_extra = list(layer_extra) if layer_extra and any(layer_extra) else [0] * nlayers
+    diag_extra = [(e * DIAGONAL + STRAIGHT // 2) // STRAIGHT for e in layer_extra]
+    relief = list(relief) if relief and any(layer_extra) else None
+    if relief:
+        relief_extra = [e // relief_share for e in layer_extra]
+        relief_diag = [(e * DIAGONAL + STRAIGHT // 2) // STRAIGHT for e in relief_extra]
+
+    h_layer_fns, h_2d, goal_layers, can_via = _build_heuristic(
+        grid, sources, goals, raw_anchors, horizontal, via_cost, allow_vias,
+        routable, layer_extra, relief=relief, relief_share=relief_share,
+        via_goals_only=via_goals_only, goal_bounds=goal_bounds,
+    )
 
     necked = neck_owners is not None and bool(neck_region)
     simple_hard = not soft and not necked and site_guard is None

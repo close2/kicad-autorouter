@@ -246,101 +246,24 @@ def _compute_h_values(
     relief_share: int = 4,
     via_goals_only: bool = False,
     goal_bounds: Optional[Tuple[int, int, int, int]] = None,
+    sources: Sequence[int] = (),
 ) -> Dict[int, int]:
-    """Evaluate the heuristic formula mirroring astar._route on every grid cell."""
-    w, gh, plane, nlayers = grid.w, grid.h, grid.plane, grid.layers
-    via_step = via_cost * astar.STRAIGHT
-    eff_via = via_step if via_step > 0 else 0
-    can_via = bool(allow_vias and nlayers > 1)
-    routable = list(routable) if routable is not None else [True] * nlayers
+    """Evaluate the exact production heuristic closures from astar._build_heuristic."""
+    nlayers = grid.layers
+    routable_l = list(routable) if routable is not None else [True] * nlayers
     le = list(layer_extra) if layer_extra and any(layer_extra) else [0] * nlayers
-    de = [(e * astar.DIAGONAL + astar.STRAIGHT // 2) // astar.STRAIGHT for e in le]
     rel = list(relief) if relief and any(le) else None
-    if rel:
-        re_ = [e // relief_share for e in le]
-        rd = [(e * astar.DIAGONAL + astar.STRAIGHT // 2) // astar.STRAIGHT for e in re_]
-    goal_layers = [False] * nlayers
-    for g_idx in goals:
-        goal_layers[g_idx // plane] = True
-    num_goal_layers = sum(1 for flag in goal_layers if flag)
-
-    x_l, y_l, d_l, dx_l, dy_l = [], [], [], [], []
-    for l_idx in range(nlayers):
-        min_e = max(0, re_[l_idx] if rel else le[l_idx])
-        min_de = max(0, rd[l_idx] if rel else de[l_idx])
-        s_c, a_c, d_c = astar.STRAIGHT + min_e, astar.AGAINST_STRAIGHT + min_e, astar.DIAGONAL + min_de
-        xl, yl = (s_c, a_c) if horizontal[l_idx] else (a_c, s_c)
-        x_l.append(xl)
-        y_l.append(yl)
-        d_l.append(d_c)
-        dx_l.append(d_c - xl)
-        dy_l.append(d_c - yl)
-    r_idx = [l_idx for l_idx in range(nlayers) if routable[l_idx]]
-    x_g = min(x_l[l] for l in r_idx) if r_idx else astar.STRAIGHT
-    y_g = min(y_l[l] for l in r_idx) if r_idx else astar.STRAIGHT
-    d_g = min(d_l[l] for l in r_idx) if r_idx else astar.DIAGONAL
-    dx_g, dy_g = d_g - x_g, d_g - y_g
-
-    raw_anchors = list(anchors)
-    per_layer = None
-    if goal_bounds is not None:
-        g_tgt = (True, tuple(goal_bounds))
-    elif not raw_anchors:
-        by_l: List[Set[Tuple[int, int]]] = [set() for _ in range(nlayers)]
-        all_g: Set[Tuple[int, int]] = set()
-        for g_idx in goals:
-            gl, rest = divmod(g_idx, plane)
-            gy, gx = divmod(rest, w)
-            by_l[gl].add((gx, gy))
-            all_g.add((gx, gy))
-        per_layer = [(False, tuple(s)) if s else None for s in by_l]
-        g_tgt = (False, tuple(all_g))
-    else:
-        by_l = [set() for _ in range(nlayers)]
-        all_g = set()
-        for g_idx in goals:
-            gl, rest = divmod(g_idx, plane)
-            gy, gx = divmod(rest, w)
-            by_l[gl].add((gx, gy))
-            all_g.add((gx, gy))
-        if num_goal_layers >= 2 and all_g.issubset(set(raw_anchors)):
-            per_layer = [(False, tuple(s)) if s else None for s in by_l]
-            g_tgt = (False, tuple(all_g))
-        else:
-            g_tgt = (False, tuple(raw_anchors))
-
-    use_via_cap = not (not can_via or (via_goals_only and num_goal_layers == 1))
-    via_cap = eff_via if num_goal_layers > 1 else 2 * eff_via
-
-    def dist(cx: int, cy: int, tgt: Tuple[bool, tuple], xc: int, yc: int, dxc: int, dyc: int) -> int:
-        is_box, data = tgt
-        if is_box:
-            x0, y0, x1, y1 = data
-            dx = x0 - cx if cx < x0 else (cx - x1 if cx > x1 else 0)
-            dy = y0 - cy if cy < y0 else (cy - y1 if cy > y1 else 0)
-            return (xc * dx + dxc * dy) if dx >= dy else (yc * dy + dyc * dx)
-        return min(
-            (xc * abs(ax - cx) + dxc * abs(ay - cy))
-            if abs(ax - cx) >= abs(ay - cy)
-            else (yc * abs(ay - cy) + dyc * abs(ax - cx))
-            for ax, ay in data
-        )
-
+    h_layer_fns, _, _, _ = astar._build_heuristic(
+        grid, sources, goals, list(anchors), horizontal, via_cost, allow_vias,
+        routable_l, le, relief=rel, relief_share=relief_share,
+        via_goals_only=via_goals_only, goal_bounds=goal_bounds,
+    )
     out: Dict[int, int] = {}
     for l_idx in range(nlayers):
-        for cy in range(gh):
-            for cx in range(w):
-                idx = grid.index(l_idx, cx, cy)
-                if not goal_layers[l_idx]:
-                    out[idx] = (1 << 50) if not can_via else dist(cx, cy, g_tgt, x_g, y_g, dx_g, dy_g) + eff_via
-                else:
-                    tl = per_layer[l_idx] if per_layer is not None else g_tgt
-                    dl = dist(cx, cy, tl, x_l[l_idx], y_l[l_idx], dx_l[l_idx], dy_l[l_idx])
-                    if not use_via_cap:
-                        out[idx] = dl
-                    else:
-                        vc = dist(cx, cy, g_tgt, x_g, y_g, dx_g, dy_g) + via_cap
-                        out[idx] = dl if dl <= vc else vc
+        fn = h_layer_fns[l_idx]
+        for cy in range(grid.h):
+            for cx in range(grid.w):
+                out[grid.index(l_idx, cx, cy)] = fn(cx, cy)
     return out
 
 
@@ -659,6 +582,97 @@ class Astar3DHeuristicTests(unittest.TestCase):
                     layer_extra=le,
                 )
                 self.assertEqual(got_cost, oracle, f"steiner trial {trial}")
+
+    def test_subbox_multilayer_via_consistency_and_dijkstra(self):
+        # 100 randomized 3-layer Steiner track (> 16 goals on L') plus
+        # shifted-bounds goals on another layer L'' verifying shared global 4x4
+        # sub-box partitioning keeps h(g)==0, edge consistency everywhere, and
+        # exact Dijkstra optimality at turn_cost=0.
+        rng = random.Random(20261228)
+        for trial in range(100):
+            gw = rng.randint(22, 30)
+            gh = rng.randint(14, 20)
+            g2 = Grid(0, 0, PITCH, gw, gh, 3)
+            own = g2.new_owner_map()
+            horiz = [bool(rng.randint(0, 1)) for _ in range(3)]
+            via_cost = rng.choice([5, 10, 20, 25])
+            via_step = via_cost * astar.STRAIGHT
+            le = [rng.choice([0, 4, 8]) for _ in range(3)]
+            de = [(e * astar.DIAGONAL + astar.STRAIGHT // 2) // astar.STRAIGHT for e in le]
+            l_track = rng.randrange(3)
+            l_stub = (l_track + rng.choice([1, 2])) % 3
+            g_set: Set[int] = set()
+            # > 16 points on l_track spanning a wide horizontal/vertical region.
+            y_t = rng.randint(2, gh - 3)
+            x0 = rng.randint(1, 3)
+            x1 = rng.randint(gw - 6, gw - 2)
+            for x in range(x0, x1 + 1):
+                g_set.add(g2.index(l_track, x, y_t))
+            for y in range(max(1, y_t - 4), min(gh - 1, y_t + 5)):
+                g_set.add(g2.index(l_track, (x0 + x1) // 2, y))
+            # Shift global bounds with stub/pad points on l_stub.
+            sx_stub = rng.randint(0, gw - 1)
+            sy_stub = rng.choice([0, gh - 1])
+            g_set.add(g2.index(l_stub, sx_stub, sy_stub))
+            if rng.randint(0, 1):
+                g_set.add(g2.index((l_track + 1) % 3, rng.randint(0, gw - 1), rng.randint(0, gh - 1)))
+            self.assertGreater(sum(1 for idx in g_set if idx // g2.plane == l_track), 16)
+
+            hv = _compute_h_values(g2, g_set, (), horiz, via_cost, True, layer_extra=le)
+            for g in g_set:
+                self.assertEqual(hv[g], 0, f"trial {trial}: h(goal) != 0")
+            for l_idx in range(3):
+                lx, dxe = le[l_idx], de[l_idx]
+                for cy in range(gh):
+                    for cx in range(gw):
+                        u = g2.index(l_idx, cx, cy)
+                        hu = hv[u]
+                        for dx, dy, diag in astar.MOVES:
+                            nx, ny = cx + dx, cy + dy
+                            if 0 <= nx < gw and 0 <= ny < gh:
+                                v = g2.index(l_idx, nx, ny)
+                                if diag:
+                                    cost = astar.DIAGONAL + dxe
+                                else:
+                                    along = (dy == 0) if horiz[l_idx] else (dx == 0)
+                                    cost = (astar.STRAIGHT if along else astar.AGAINST_STRAIGHT) + lx
+                                self.assertLessEqual(hu, cost + hv[v], (trial, u, v, hu, cost, hv[v]))
+                        for other in range(3):
+                            if other != l_idx:
+                                v = g2.index(other, cx, cy)
+                                self.assertLessEqual(hu, via_step + hv[v], (trial, u, v, hu, via_step, hv[v]))
+
+            # Also compare A* vs exact Dijkstra from a random non-goal source.
+            for _ in range(rng.randint(5, 15)):
+                ol = rng.randrange(3)
+                idx = g2.index(ol, rng.randint(0, gw - 1), rng.randint(0, gh - 1))
+                if idx not in g_set:
+                    own[idx] = BLOCKED
+            for _ in range(20):
+                s_idx = g2.index(rng.randrange(3), rng.randint(0, gw - 1), rng.randint(0, gh - 1))
+                if s_idx not in g_set and own[s_idx] == 0:
+                    break
+            else:
+                continue
+            oracle = _dijkstra_oracle(
+                g2, own, bytearray(g2.plane), 1, {s_idx}, g_set, horiz,
+                via_cost=via_cost, allow_vias=True, via_reach=0, turn_cost=0,
+                layer_extra=le,
+            )
+            got_path = astar.route(
+                g2, own, bytearray(g2.plane), 1, {s_idx}, g_set, (),
+                horiz, via_cost=via_cost, allow_vias=True, via_reach=0,
+                max_expansions=100_000, turn_cost=0, layer_extra=le,
+            )
+            if oracle is None:
+                self.assertIsNone(got_path, f"subbox dijkstra trial {trial}")
+            else:
+                self.assertIsNotNone(got_path, f"subbox dijkstra trial {trial}")
+                got_cost = _path_cost(
+                    g2, got_path, horiz, via_cost=via_cost, turn_cost=0,
+                    layer_extra=le,
+                )
+                self.assertEqual(got_cost, oracle, f"subbox dijkstra trial {trial}")
 
 
 if __name__ == "__main__":
