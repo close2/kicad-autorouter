@@ -526,9 +526,11 @@ def _merge_collinear(segments):
 
 class Router:
     def __init__(self, problem: RoutingProblem):
+        t0 = time.time()
         self.p = problem
         self.grid = problem.grid
         self.opts = problem.options
+        watchdog.stage(f"claiming {len(problem.existing)} movable path(s)" if problem.existing else "router setup")
         self.horizontal = [l.horizontal for l in problem.layers]
         self.routable = [l.routable for l in problem.layers]
         self.plane_nets = [l.plane_net for l in problem.layers]
@@ -564,6 +566,7 @@ class Router:
         # entered below: the pipeline removes board items by path id
         self.next_pid = max([self.next_pid] + [ex.path.pid + 1 for ex in problem.existing])
         for ex in problem.existing:
+            watchdog.tick()
             net = problem.nets.get(ex.path.net)
             if net is None or not net.clusters:
                 continue
@@ -582,6 +585,7 @@ class Router:
         for code in {ex.path.net for ex in problem.existing}:
             if code in self.parent:
                 self._rebuild_union(code)
+        problem.stats["router_init_seconds"] = time.time() - t0
 
     # ---- clusters -------------------------------------------------------
 
@@ -1568,7 +1572,7 @@ class Router:
                 if ca2.a == ca2.b or cb2.a == cb2.b:
                     continue
                 tried += 1
-                if self._try_pair_once(ca2, cb2, via_cost, cap, on_path, cancelled):
+                if self._try_pair_once(ca2, cb2, via_cost, cap, on_path, cancelled, orig_pair=(ca, cb)):
                     return True
                 why = why or self._pair_why
                 # "blocked": these pins' entries hit other copper; the
@@ -1721,7 +1725,8 @@ class Router:
             cache[reach] = got
         return got
 
-    def _try_pair_once(self, ca: Connection, cb: Connection, via_cost: int, cap: int, on_path, cancelled) -> bool:
+    def _try_pair_once(self, ca: Connection, cb: Connection, via_cost: int, cap: int, on_path, cancelled,
+                       orig_pair: Optional[Tuple[Connection, Connection]] = None) -> bool:
         """Route two connections of a differential pair as one coupled track:
         a centreline as wide as both tracks and their gap is searched, then
         split into the two tracks offset to either side, each joined to its
@@ -2001,8 +2006,9 @@ class Router:
                                 also_ok=cb.net, source_costs=s_costs, routable=self.routable, via_guard=p.via_guard,
                                 lane_guard=guard, via_lead=int(math.ceil(lead_nm / grid.pitch)),
                                 lead_from=lead_from, layer_extra=self._layer_extra(ca.net))
-            self._record_search(ca)
-            self._record_search(cb)
+            orig_ca, orig_cb = orig_pair or (ca, cb)
+            self._record_search(orig_ca)
+            self._record_search(orig_cb)
             if not cells or len(cells) < 2:
                 if _DEBUG:
                     print(f"[pair-path] {na.name} vias {allow}: no path after {astar.LAST['expansions']} expansions"
@@ -2655,6 +2661,9 @@ class Router:
                     self._pair_fail(na.name, 'blocked', 'entries would run into other copper')
                 else:
                     self._pair_fail(na.name, 'pinch', 'halves would pinch: routed separately')
+                for c in (orig_ca, orig_cb):
+                    self.rejected_candidates.setdefault((c.net, min(c.a, c.b), max(c.a, c.b)),
+                                                        f"coupled_pair_{self._pair_why}")
                 return False
             if len(pieces) > 1:
                 self.pair_vias = getattr(self, "pair_vias", 0) + len(pieces) - 1
@@ -3245,8 +3254,11 @@ class Router:
                 if stop():
                     failed.extend(c for c in (ca, cb) if self._find(c.net, c.a) != self._find(c.net, c.b))
                     continue
+                report(f"{self.p.nets[ca.net].name}/{self.p.nets[cb.net].name}", "searching pair ")
                 if self._try_pair(ca, cb, opts.via_cost, opts.max_expansions, on_path, budget(PAIR_BUDGET)):
                     self.pairs_routed += 1
+                elif stop():
+                    failed.extend(c for c in (ca, cb) if self._find(c.net, c.a) != self._find(c.net, c.b))
                 else:
                     self._route_exception(ca, cb, opts.via_cost, opts.max_expansions, on_path, budget(PAIR_BUDGET), failed)
                 report(self.p.nets[ca.net].name)
@@ -3272,6 +3284,7 @@ class Router:
                 # single-ended at once: deferred, it finds the room taken
                 allow = self._allow_swap
                 self._allow_swap = allow or ca.estimate * self.grid.pitch >= early
+                report(f"{self.p.nets[ca.net].name}/{self.p.nets[cb.net].name}", "searching pair ")
                 try:
                     ok = self._try_pair(ca, cb, opts.via_cost, opts.max_expansions, on_path, budget(PAIR_BUDGET))
                 finally:
@@ -3286,12 +3299,19 @@ class Router:
                              or (opts.pair_loose_ends and self._pair_why == "blocked")):
                     deferred.append((ca, cb))
                     done += 2
+                    report(self.p.nets[ca.net].name, "deferred pair ")
+                    continue
+                if stop():
+                    failed.extend(c for c in (ca, cb) if self._find(c.net, c.a) != self._find(c.net, c.b))
+                    done += 2
+                    report(self.p.nets[ca.net].name)
                     continue
                 # an exception: coupling impossible or unnecessary, connect each line directly
                 self._route_exception(ca, cb, opts.via_cost, opts.max_expansions, on_path, budget(PAIR_BUDGET), failed)
                 done += 2
                 report(self.p.nets[ca.net].name)
                 continue
+            report(self.p.nets[conn.net].name, "searching ")
             if not self._try(conn, opts.via_cost, opts.max_expansions, on_path, budget()):
                 failed.append(conn)
             done += 1
