@@ -432,8 +432,12 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
                     cost += BODY_PENALTY
                 elif lg and lg != net and lg != also_ok:
                     cost += LANE_PENALTY
-            if soft and owners[idx] not in (0, net) and routed[idx] != 0:
-                cost += rip_penalty
+            if soft:
+                in_neck = necked and idx in neck_region
+                o_here = neck_owners[idx] if in_neck else owners[idx]
+                r_here = (neck_routed if in_neck and neck_routed is not None else routed)[idx]
+                if o_here not in (0, net) and r_here != 0:
+                    cost += rip_penalty
             if history is not None:
                 cost += history[idx]
             return cost
@@ -586,13 +590,14 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
         g0 = source_costs.get(s, 0) if source_costs else 0
         g[s] = g0
         came[s] = (-1, -1)
-        heappush(heap, (g0 + h_layer_fns[sl](sx, sy), g0, s, -1))
+        heappush(heap, (g0 + h_layer_fns[sl](sx, sy), -g0, s, -1))
     expansions = 0
     LAST["capped"] = False
 
     try:
         while heap:
-            f, gc, idx, move = heappop(heap)
+            f, neg_gc, idx, move = heappop(heap)
+            gc = -neg_gc
             if idx in closed:
                 continue
             if idx in goals:
@@ -678,7 +683,7 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
                         if ng < g_get(nidx, INF):
                             g[nidx] = ng
                             came[nidx] = (idx, m)
-                            heappush(heap, (ng + hl_fn(nx, ny), ng, nidx, m))
+                            heappush(heap, (ng + hl_fn(nx, ny), -ng, nidx, m))
                 else:
                     for m, dx, dy, diag, step in moves:
                         nx = cx + dx
@@ -706,7 +711,7 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
                         if ng < g_get(nidx, INF):
                             g[nidx] = ng
                             came[nidx] = (idx, m)
-                            heappush(heap, (ng + hl_fn(nx, ny), ng, nidx, m))
+                            heappush(heap, (ng + hl_fn(nx, ny), -ng, nidx, m))
             else:
                 for m, dx, dy, diag, step in moves:
                     nx = cx + dx
@@ -726,7 +731,7 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
                     if ng < g_get(nidx, INF):
                         g[nidx] = ng
                         came[nidx] = (idx, m)
-                        heappush(heap, (ng + hl_fn(nx, ny), ng, nidx, m))
+                        heappush(heap, (ng + hl_fn(nx, ny), -ng, nidx, m))
 
             if can_via:
                 # the layers a via here could go on to, before the costly barrel check
@@ -755,7 +760,7 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
                     if ng < g_get(nidx, INF):
                         g[nidx] = ng
                         came[nidx] = (idx, 8)
-                        heappush(heap, (ng + h_layer_fns[other](cx, cy), ng, nidx, 8))
+                        heappush(heap, (ng + h_layer_fns[other](cx, cy), -ng, nidx, 8))
         return None
     finally:
         LAST["expansions"] = expansions

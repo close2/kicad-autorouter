@@ -32,6 +32,9 @@ def _path_cost(
     rip_penalty: int = 0,
     net: int = 1,
     history=None,
+    neck_owners=None,
+    neck_region: Optional[Set[int]] = None,
+    neck_routed=None,
 ) -> int:
     nlayers = grid.layers
     plane = grid.plane
@@ -47,6 +50,7 @@ def _path_cost(
         re_ = le
         rd = de
     move_map = {(dx, dy): m for m, (dx, dy, _) in enumerate(astar.MOVES)}
+    necked = neck_owners is not None and bool(neck_region)
     total = 0
     prev_move = -1
     for i in range(len(path) - 1):
@@ -77,7 +81,10 @@ def _path_cost(
             prev_move = m
         ex = 0
         if soft_owners is not None and soft_routed is not None:
-            if soft_owners[b] not in (0, net) and soft_routed[b] != 0:
+            in_neck = necked and b in neck_region
+            o_here = neck_owners[b] if in_neck else soft_owners[b]
+            r_here = (neck_routed if in_neck and neck_routed is not None else soft_routed)[b]
+            if o_here not in (0, net) and r_here != 0:
                 ex += rip_penalty
         if history is not None:
             ex += history[b]
@@ -135,8 +142,12 @@ def _dijkstra_oracle(
 
     def extra(idx: int) -> int:
         c = 0
-        if soft and owners[idx] not in (0, net) and routed[idx] != 0:
-            c += rip_penalty
+        if soft:
+            in_neck = necked and idx in neck_region
+            o_here = neck_owners[idx] if in_neck else owners[idx]
+            r_here = (neck_routed if in_neck and neck_routed is not None else routed)[idx]
+            if o_here not in (0, net) and r_here != 0:
+                c += rip_penalty
         if history is not None:
             c += history[idx]
         return c
@@ -382,6 +393,7 @@ class Astar3DHeuristicTests(unittest.TestCase):
             grid, path, horizontal, via_cost, turn_cost=turn_cost, layer_extra=layer_extra,
             relief=relief, soft_owners=owners if routed is not None else None,
             soft_routed=routed, rip_penalty=rip_penalty, net=1, history=history,
+            neck_owners=neck_owners, neck_region=neck_region, neck_routed=neck_routed,
         )
         self.assertEqual(actual, expected, f"{msg}: astar={actual} != dijkstra={expected}")
         return path

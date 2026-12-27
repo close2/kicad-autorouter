@@ -1017,7 +1017,7 @@ class Router:
         net = self.p.nets[conn.net]
         width = conn.width or net.rules.width
         reach = max(0, int(math.ceil((net.rules.via_diameter - width) / 2 / grid.pitch))) + 1
-        spots = list(cells)
+        via_spots: List[int] = []
         for k in range(1, len(cells)):
             if cells[k] // grid.plane != cells[k - 1] // grid.plane:
                 _, cx, cy = grid.unpack(cells[k])
@@ -1025,18 +1025,27 @@ class Router:
                     for dy in range(-reach, reach + 1):
                         if dx * dx + dy * dy <= reach * reach and grid.inside(cx + dx, cy + dy):
                             for layer in range(grid.layers):
-                                spots.append(grid.index(layer, cx + dx, cy + dy))
+                                via_spots.append(grid.index(layer, cx + dx, cy + dy))
         # near a fine-pitch pin the search judged cells by the neck-width map:
         # who claimed them there is in that map's routed record
         region = self._neck_region(conn)
         neck_routed = self.routed.get((conn.neck, net.rules.clearance)) if region else None
         out: Set[int] = set()
-        for idx in spots:
-            pids = [routed[idx]]
+        for idx in via_spots:
+            pid = routed[idx]
+            if pid and pid in self.paths and self.paths[pid].conn.net != conn.net and self._rippable(pid, conn):
+                out.add(pid)
+        for k, idx in enumerate(cells):
             if neck_routed is not None and idx in region:
-                pids.append(neck_routed[idx])
+                # Interior neck-width track cells only depend on the neck map;
+                # a transition entering `region` also ends the full-width leg.
+                pids = [neck_routed[idx]]
+                if k > 0 and cells[k - 1] not in region:
+                    pids.append(routed[idx])
+            else:
+                pids = [routed[idx]]
             for pid in pids:
-                if pid and pid in self.paths and self.paths[pid].conn.net != conn.net:
+                if pid and pid in self.paths and self.paths[pid].conn.net != conn.net and self._rippable(pid, conn):
                     out.add(pid)
         return out
 
@@ -1049,9 +1058,19 @@ class Router:
         net = self.p.nets[conn.net]
         width = conn.width or net.rules.width
         reach = max(0, int(math.ceil((net.rules.via_diameter - width) / 2 / grid.pitch))) + 1
+        region = self._neck_region(conn)
+        neck_routed = self.routed.get((conn.neck, net.rules.clearance)) if region else None
         if self.history is None:
             self.history = array("i", [0]) * grid.size
-        hit: Set[int] = {idx for idx in cells if routed[idx] in blockers}
+        hit: Set[int] = set()
+        for k, idx in enumerate(cells):
+            if neck_routed is not None and idx in region:
+                hit_here = (neck_routed[idx] in blockers
+                            or (k > 0 and cells[k - 1] not in region and routed[idx] in blockers))
+            else:
+                hit_here = routed[idx] in blockers
+            if hit_here:
+                hit.add(idx)
         for k in range(1, len(cells)):
             if cells[k] // grid.plane == cells[k - 1] // grid.plane:
                 continue
@@ -3341,6 +3360,7 @@ class Router:
                     continue
                 self._remember_conflict(conn, cells, set(blockers))
                 before = dict(self.paths)
+                rips_before = dict(self.rips)
                 marks = (len(self.restore), len(self.ripped_existing), self.shoved)
                 ripped = self._rip(blockers, on_remove)
                 sizes = {c.net: len(self.p.nets[c.net].clusters) for c in [conn] + ripped}
@@ -3363,6 +3383,7 @@ class Router:
                     # Scoped repair may not exchange its target for a broken
                     # existing net outside the requested connection set.
                     self._undo_rip(before, marks, on_path, on_remove)
+                    self.rips = rips_before
                     self.undone += 1
                     self.rejected_candidates[(conn.net, min(conn.a, conn.b), max(conn.a, conn.b))] = (
                         "fixed_copper_contacts_would_be_lost" if fixed_loss else
