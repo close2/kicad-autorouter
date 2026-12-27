@@ -22,7 +22,7 @@ from .raster_cache import RasterCache, shape_key
 from . import constraints
 from . import dru
 from . import watchdog
-from .grid import BLOCKED, BODY_LANE, Grid, jog
+from .grid import BLOCKED, BODY_LANE, Grid, OffsetCells, jog
 from .problem import (ExistingPath, Cluster, Connection, LayerInfo, NativeOptions, NetInfo, NetRules,
                       RoutedPath, RoutingProblem, SCOPE_BOARD, SCOPE_SELECTION, SCOPE_SHEETS,
                       SIZE_AUTO, SIZE_CURRENT, SIZE_FIXED)
@@ -34,7 +34,7 @@ WIDE_RULE_NM = 1_000_000     # a custom-rule clearance this wide is rasterized f
 
 
 
-def scoped_grid_bounds(board, options):
+def scoped_grid_bounds(board, options, layer_of=None):
     """Scope geometry plus a routing margin, in board coordinates."""
     if not options.scoped_grid or options.scope == SCOPE_BOARD or options.shove_margin_mm <= 0:
         return None
@@ -42,20 +42,75 @@ def scoped_grid_bounds(board, options):
     if options.scope == SCOPE_SHEETS:
         refs = {f.GetReference() for f in board.GetFootprints() if sheet_of(f) in options.scope_sheets}
         names = set()
-    codes = {c for c, n in board.GetNetsByNetcode().items() if c > 0 and n.GetNetname() in names}
+    if layer_of is None:
+        layer_of = {l.kicad_id: l.index for l in copper_layers(board, options)}
+    by_code = board.GetNetsByNetcode()
+    plane_codes = _plane_nets(board, layer_of) if options.plane_nets else set()
+    skipped_codes = {c for c, n in by_code.items() if c > 0 and _skip_net(n, options)}
+    named_codes = {c for c, n in by_code.items() if c > 0 and n.GetNetname() in names}
+    signal_codes = {c for c in named_codes if c not in plane_codes and c not in skipped_codes}
     for fp in board.GetFootprints():
         if fp.GetReference() in refs:
-            codes.update(p.GetNetCode() for p in fp.Pads() if p.GetNetCode() > 0)
+            signal_codes.update(
+                p.GetNetCode() for p in fp.Pads()
+                if p.GetNetCode() > 0 and p.GetNetCode() not in plane_codes and p.GetNetCode() not in skipped_codes
+            )
     boxes = []
+    if signal_codes or refs:
+        codes = signal_codes
+    elif options.stray_pads:
+        wanted = set(options.stray_pads)
+        all_pads = list(board.GetPads())
+        strays = [p for p in all_pads if str(p.m_Uuid.AsString()) in wanted]
+        if strays:
+            codes = set()
+            zones_by_net: Dict[int, list] = {}
+            for zone in board.Zones():
+                if not zone.GetIsRuleArea() and zone.GetNetCode() > 0:
+                    if any(l in layer_of for l in zone.GetLayerSet().CuStack()):
+                        zones_by_net.setdefault(zone.GetNetCode(), []).append(zone)
+            for sp in strays:
+                fp = sp.GetParentFootprint()
+                if fp is not None:
+                    boxes.extend(_bbox(p) for p in fp.Pads())
+                else:
+                    boxes.append(_bbox(sp))
+                sp_code = sp.GetNetCode()
+                sp_pos = sp.GetPosition()
+                others = [p for p in all_pads if p.GetNetCode() == sp_code and str(p.m_Uuid.AsString()) not in wanted]
+                zones = zones_by_net.get(sp_code, ())
+                covered = [p for p in others if any(_zone_covers(z, p.GetPosition().x, p.GetPosition().y, 1_500_000) for z in zones)]
+                pool = covered or others
+                if pool:
+                    nearest = min(pool, key=lambda p: (p.GetPosition().x - sp_pos.x) ** 2 + (p.GetPosition().y - sp_pos.y) ** 2)
+                    nfp = nearest.GetParentFootprint()
+                    if nfp is not None:
+                        boxes.extend(_bbox(p) for p in nfp.Pads())
+                    else:
+                        boxes.append(_bbox(nearest))
+        else:
+            codes = named_codes - skipped_codes
+    else:
+        codes = named_codes - skipped_codes
     for fp in board.GetFootprints():
         pads = list(fp.Pads())
         if fp.GetReference() in refs or any(p.GetNetCode() in codes for p in pads):
             # Keep the whole pin ring, including inward escape space.
             boxes.extend(_bbox(p) for p in pads)
-    boxes.extend(_bbox(t) for t in board.GetTracks() if t.GetNetCode() in codes)
+    transient = set(options.movable_uuids) | set(getattr(options, "_job_uuids", ()))
+    boxes.extend(
+        _bbox(t) for t in board.GetTracks()
+        if t.GetNetCode() in codes and (not transient or str(t.m_Uuid.AsString()) not in transient)
+    )
     if not boxes:
         return None
-    margin = int(round(max(options.shove_margin_mm, options.plane_fanout_reach_mm if options.fanout_vias else 0) * 1e6))
+    use_fanout_reach = bool(
+        options.fanout_vias
+        or getattr(options, "_fanout_margin", False)
+        or options.movable_uuids
+        or options.escape_sides
+    )
+    margin = int(round(max(options.shove_margin_mm, options.plane_fanout_reach_mm if use_fanout_reach else 0) * 1e6))
     return (min(b[0] for b in boxes) - margin, min(b[1] for b in boxes) - margin,
             max(b[2] for b in boxes) + margin, max(b[3] for b in boxes) + margin)
 
@@ -1058,7 +1113,7 @@ def extract(board, options: NativeOptions, status=None, *, bounds_nm=None) -> Ro
                      (bb.GetX(), bb.GetY() + bb.GetHeight())):
             outline.Append(x, y)
     bb = outline.BBox()
-    bounds = bounds_nm if bounds_nm is not None else scoped_grid_bounds(board, options)
+    bounds = bounds_nm if bounds_nm is not None else scoped_grid_bounds(board, options, layer_of=layer_of)
     coarse = max(10_000, int(round(getattr(options, "coarse_pitch_mm", 0.0) * 1_000_000)))
     cap_cells = getattr(options, "grid_cells_cap", 0)
     while True:
@@ -1534,16 +1589,23 @@ def extract(board, options: NativeOptions, status=None, *, bounds_nm=None) -> Ro
     main_outline, holes = rings[0]
     for extra, _ in rings[1:]:
         pass                                            # multiple outlines: route inside the first
+    outline_pts = tuple(main_outline)
+    hole_pts = tuple(tuple(hole) for hole in holes)
+    edge_cells0: Dict[int, List[int]] = {}
+    for (width, _), _own in owners.items():
+        if width not in edge_cells0:
+            r = edge_clr + width // 2
+            outline_key = (raster_grid, 0, "outline", outline_pts, hole_pts, r)
+            edge_cells0[width] = cache.get(
+                outline_key,
+                lambda r=r: grid.outside_polygon_cells(0, main_outline, holes, r),
+            )
     for layer in layers:
-        edge_cells: Dict[int, List[int]] = {}      # the band depends on the width only, not the rule group
-        for (width, clearance), own in owners.items():
-            cells = edge_cells.get(width)
-            if cells is None:
-                outline_key = (raster_grid, layer.index, "outline", tuple(main_outline),
-                               tuple(tuple(hole) for hole in holes), edge_clr + width // 2)
-                cells = edge_cells[width] = cache.get(outline_key, lambda: grid.outside_polygon_cells(
-                    layer.index, main_outline, holes, edge_clr + width // 2))
-            grid.mark(own, cells, BLOCKED)
+        delta = layer.index * grid.plane
+        shifted = ({w: OffsetCells(c, delta) for w, c in edge_cells0.items()}
+                   if delta else edge_cells0)
+        for (width, _), own in owners.items():
+            grid.mark(own, shifted[width], BLOCKED)
     first_map = owners[keys[0]]
     for idx in range(grid.plane):
         if first_map[idx] == BLOCKED:
