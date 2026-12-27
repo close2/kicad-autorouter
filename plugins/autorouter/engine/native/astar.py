@@ -173,12 +173,17 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
     `site_guard` (cell -> net whose pin via site it is) keeps other nets off
     those cells, even in a rip-up search.
     """
+    TOTALS["searches"] += 1
+    if not goals:
+        return None
     w, plane, nlayers = grid.w, grid.plane, grid.layers
     sources = list(sources)
     via_step = via_cost * STRAIGHT
+    eff_via = via_step if via_step > 0 else 0
+    can_via = bool(allow_vias and nlayers > 1)
     soft = routed is not None and rippable is not None
     routable = list(routable) if routable is not None else [True] * nlayers
-    anchors = list(anchors) or [grid.unpack(next(iter(goals)))[1:]]
+    raw_anchors = list(anchors)
     layer_extra = list(layer_extra) if layer_extra and any(layer_extra) else [0] * nlayers
     diag_extra = [(e * DIAGONAL + STRAIGHT // 2) // STRAIGHT for e in layer_extra]
     relief = list(relief) if relief and any(layer_extra) else None
@@ -186,22 +191,152 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
         relief_extra = [e // relief_share for e in layer_extra]
         relief_diag = [(e * DIAGONAL + STRAIGHT // 2) // STRAIGHT for e in relief_extra]
 
-    def h(idx: int) -> int:
-        rest = idx % plane
-        cy, cx = divmod(rest, w)
-        if goal_bounds is not None:
+    # Exact admissible and consistent 3D layer-transition + anisotropic
+    # preferred-direction + uniform layer_extra lower bound.
+    goal_layers = [False] * nlayers
+    for g_idx in goals:
+        goal_layers[g_idx // plane] = True
+    num_goal_layers = sum(1 for flag in goal_layers if flag)
+
+    x_layer: List[int] = []
+    y_layer: List[int] = []
+    d_layer: List[int] = []
+    dx_layer: List[int] = []
+    dy_layer: List[int] = []
+    for l_idx in range(nlayers):
+        min_e = relief_extra[l_idx] if relief else layer_extra[l_idx]
+        if min_e < 0:
+            min_e = 0
+        min_de = relief_diag[l_idx] if relief else diag_extra[l_idx]
+        if min_de < 0:
+            min_de = 0
+        s_c = STRAIGHT + min_e
+        a_c = AGAINST_STRAIGHT + min_e
+        d_c = DIAGONAL + min_de
+        if horizontal[l_idx]:
+            xl, yl = s_c, a_c
+        else:
+            xl, yl = a_c, s_c
+        x_layer.append(xl)
+        y_layer.append(yl)
+        d_layer.append(d_c)
+        dx_layer.append(d_c - xl)
+        dy_layer.append(d_c - yl)
+
+    routable_indices = [l_idx for l_idx in range(nlayers) if routable[l_idx]]
+    if routable_indices:
+        x_glob = min(x_layer[l_idx] for l_idx in routable_indices)
+        y_glob = min(y_layer[l_idx] for l_idx in routable_indices)
+        d_glob = min(d_layer[l_idx] for l_idx in routable_indices)
+    else:
+        x_glob, y_glob, d_glob = STRAIGHT, STRAIGHT, DIAGONAL
+    dx_glob = d_glob - x_glob
+    dy_glob = d_glob - y_glob
+
+    def _pack_target(pts: Set[Tuple[int, int]]):
+        if len(pts) <= 16:
+            return (False, tuple(pts))
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        return (True, (min(xs), min(ys), max(xs), max(ys)))
+
+    h_is_bounds = goal_bounds is not None
+    per_layer_targets: Optional[List[Optional[Tuple[bool, tuple]]]] = None
+    global_target: Tuple[bool, tuple]
+    if h_is_bounds:
+        global_target = (True, tuple(goal_bounds))
+        anchors_2d: List[Tuple[int, int]] = []
+    elif not raw_anchors:
+        g_by_layer: List[Set[Tuple[int, int]]] = [set() for _ in range(nlayers)]
+        all_g: Set[Tuple[int, int]] = set()
+        for g_idx in goals:
+            gl, grest = divmod(g_idx, plane)
+            gy, gx = divmod(grest, w)
+            pt = (gx, gy)
+            g_by_layer[gl].add(pt)
+            all_g.add(pt)
+        per_layer_targets = [
+            _pack_target(g_by_layer[l_idx]) if g_by_layer[l_idx] else None
+            for l_idx in range(nlayers)
+        ]
+        global_target = _pack_target(all_g)
+        anchors_2d = list(all_g) if len(all_g) <= 16 else [
+            (global_target[1][0], global_target[1][1]),
+            (global_target[1][2], global_target[1][3]),
+        ]
+    else:
+        anchors_2d = raw_anchors
+        if num_goal_layers >= 2 and len(goals) <= 64:
+            g_by_layer = [set() for _ in range(nlayers)]
+            all_g = set()
+            for g_idx in goals:
+                gl, grest = divmod(g_idx, plane)
+                gy, gx = divmod(grest, w)
+                pt = (gx, gy)
+                g_by_layer[gl].add(pt)
+                all_g.add(pt)
+            if all_g.issubset(set(raw_anchors)):
+                per_layer_targets = [
+                    _pack_target(g_by_layer[l_idx]) if g_by_layer[l_idx] else None
+                    for l_idx in range(nlayers)
+                ]
+                global_target = _pack_target(all_g)
+            else:
+                global_target = (False, tuple(raw_anchors))
+        else:
+            global_target = (False, tuple(raw_anchors))
+
+    # Minimum via penalty added when leaving a layer (or taking a 2-via
+    # orthogonal-layer detour from a single goal layer).
+    via_cap_on_goal = (0 if (not can_via or (via_goals_only and num_goal_layers == 1))
+                       else (eff_via if num_goal_layers > 1 else 2 * eff_via))
+    use_via_cap = not (not can_via or (via_goals_only and num_goal_layers == 1))
+
+    def _dist_metric(cx: int, cy: int, target: Tuple[bool, tuple],
+                     xc: int, yc: int, dxc: int, dyc: int) -> int:
+        is_box, data = target
+        if is_box:
+            x0, y0, x1, y1 = data
+            dx = x0 - cx if cx < x0 else (cx - x1 if cx > x1 else 0)
+            dy = y0 - cy if cy < y0 else (cy - y1 if cy > y1 else 0)
+            return (xc * dx + dxc * dy) if dx >= dy else (yc * dy + dyc * dx)
+        best = -1
+        for ax, ay in data:
+            dx = ax - cx if ax >= cx else cx - ax
+            dy = ay - cy if ay >= cy else cy - ay
+            d = (xc * dx + dxc * dy) if dx >= dy else (yc * dy + dyc * dx)
+            if best < 0 or d < best:
+                best = d
+        return best if best >= 0 else 0
+
+    def h_2d(cx: int, cy: int) -> int:
+        if h_is_bounds:
             x0, y0, x1, y1 = goal_bounds
-            dx = max(x0 - cx, 0, cx - x1)
-            dy = max(y0 - cy, 0, cy - y1)
-            return STRAIGHT * max(dx, dy) + (DIAGONAL - STRAIGHT) * min(dx, dy)
-        best = None
-        for ax, ay in anchors:
+            dx = x0 - cx if cx < x0 else (cx - x1 if cx > x1 else 0)
+            dy = y0 - cy if cy < y0 else (cy - y1 if cy > y1 else 0)
+            return STRAIGHT * (dx if dx > dy else dy) + (DIAGONAL - STRAIGHT) * (dy if dx > dy else dx)
+        best = -1
+        for ax, ay in anchors_2d:
             dx = ax - cx if ax >= cx else cx - ax
             dy = ay - cy if ay >= cy else cy - ay
             d = STRAIGHT * (dx if dx > dy else dy) + (DIAGONAL - STRAIGHT) * (dy if dx > dy else dx)
-            if best is None or d < best:
+            if best < 0 or d < best:
                 best = d
-        return best
+        return best if best >= 0 else 0
+
+    def h(idx: int) -> int:
+        layer, rest = divmod(idx, plane)
+        cy, cx = divmod(rest, w)
+        if not goal_layers[layer]:
+            if not can_via:
+                return 1 << 50
+            return _dist_metric(cx, cy, global_target, x_glob, y_glob, dx_glob, dy_glob) + eff_via
+        tgt_l = per_layer_targets[layer] if per_layer_targets is not None else global_target
+        dl = _dist_metric(cx, cy, tgt_l, x_layer[layer], y_layer[layer], dx_layer[layer], dy_layer[layer])
+        if not use_via_cap:
+            return dl
+        v_cap = _dist_metric(cx, cy, global_target, x_glob, y_glob, dx_glob, dy_glob) + via_cap_on_goal
+        return dl if dl <= v_cap else v_cap
 
     necked = neck_owners is not None and neck_region
 
@@ -276,7 +411,7 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
     def near_end(idx: int, cx: int, cy: int) -> bool:
         if not via_lead:
             return False
-        if h(idx) < lead_cost:
+        if h_2d(cx, cy) < lead_cost:
             return True
         # distance to the source stretch
         t = 0.0 if slen2 == 0 else max(0.0, min(1.0, ((cx - sx0) * sdx + (cy - sy0) * sdy) / slen2))
@@ -350,12 +485,13 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
                     todo.append(y)
         return True, steps
 
-    TOTALS["searches"] += 1
     _t0 = _time.time()
     g: Dict[int, int] = {}
     came: Dict[int, Tuple[int, int]] = {}      # idx -> (prev idx, move id)
     heap = []
     for s in sources:
+        if not can_via and not goal_layers[s // plane]:
+            continue
         g0 = source_costs.get(s, 0) if source_costs else 0
         g[s] = g0
         came[s] = (-1, -1)

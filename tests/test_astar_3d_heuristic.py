@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+"""Admissibility, consistency, and optimality tests for A*'s 3D anisotropic heuristic."""
+import heapq
+import os
+import random
+import sys
+import unittest
+from array import array
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+os.environ.setdefault("KICAD_AUTOROUTER_NO_REGISTER", "1")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins"))
+
+from autorouter.engine.native import astar  # noqa: E402
+from autorouter.engine.native.grid import BLOCKED, Grid  # noqa: E402
+
+PITCH = 100_000
+
+
+def _path_cost(
+    grid: Grid,
+    path: Sequence[int],
+    horizontal: Sequence[bool],
+    via_cost: int,
+    turn_cost: int = 0,
+    layer_extra: Optional[Sequence[int]] = None,
+    relief: Optional[Sequence[Tuple[int, int, int, int]]] = None,
+    relief_share: int = 4,
+    soft_owners=None,
+    soft_routed=None,
+    rip_penalty: int = 0,
+    net: int = 1,
+    history=None,
+) -> int:
+    nlayers = grid.layers
+    plane = grid.plane
+    w = grid.w
+    via_step = via_cost * astar.STRAIGHT
+    le = list(layer_extra) if layer_extra and any(layer_extra) else [0] * nlayers
+    de = [(e * astar.DIAGONAL + astar.STRAIGHT // 2) // astar.STRAIGHT for e in le]
+    rel = list(relief) if relief and any(le) else None
+    if rel:
+        re_ = [e // relief_share for e in le]
+        rd = [(e * astar.DIAGONAL + astar.STRAIGHT // 2) // astar.STRAIGHT for e in re_]
+    else:
+        re_ = le
+        rd = de
+    move_map = {(dx, dy): m for m, (dx, dy, _) in enumerate(astar.MOVES)}
+    total = 0
+    prev_move = -1
+    for i in range(len(path) - 1):
+        a, b = path[i], path[i + 1]
+        la, ra = divmod(a, plane)
+        lb, rb = divmod(b, plane)
+        if la != lb:
+            step = via_step
+            prev_move = 8
+        else:
+            ya, xa = divmod(ra, w)
+            yb, xb = divmod(rb, w)
+            dx, dy = xb - xa, yb - ya
+            m = move_map[(dx, dy)]
+            lx, dx_extra = le[la], de[la]
+            if rel and lx:
+                for rx0, ry0, rx1, ry1 in rel:
+                    if rx0 <= xa <= rx1 and ry0 <= ya <= ry1:
+                        lx, dx_extra = re_[la], rd[la]
+                        break
+            if dx != 0 and dy != 0:
+                step = astar.DIAGONAL + dx_extra
+            else:
+                along = (dy == 0) if horizontal[la] else (dx == 0)
+                step = (astar.STRAIGHT if along else astar.AGAINST_STRAIGHT) + lx
+            if prev_move != -1 and prev_move != m:
+                step += turn_cost
+            prev_move = m
+        ex = 0
+        if soft_owners is not None and soft_routed is not None:
+            if soft_owners[b] not in (0, net) and soft_routed[b] != 0:
+                ex += rip_penalty
+        if history is not None:
+            ex += history[b]
+        total += step + ex
+    return total
+
+
+def _dijkstra_oracle(
+    grid: Grid,
+    owners,
+    via_block: bytearray,
+    net: int,
+    sources: Set[int],
+    goals: Set[int],
+    horizontal: Sequence[bool],
+    via_cost: int,
+    allow_vias: bool,
+    via_reach: int,
+    turn_cost: int = 0,
+    routable: Optional[Sequence[bool]] = None,
+    layer_extra: Optional[Sequence[int]] = None,
+    relief: Optional[Sequence[Tuple[int, int, int, int]]] = None,
+    relief_share: int = 4,
+    via_goals_only: bool = False,
+    routed=None,
+    rippable=None,
+    rip_penalty: int = 0,
+    history=None,
+    neck_owners=None,
+    neck_region: Optional[Set[int]] = None,
+    neck_routed=None,
+) -> Optional[int]:
+    """Exact Dijkstra (h = 0) over the identical transition graph (including move id when turn_cost > 0)."""
+    w, gh, plane, nlayers = grid.w, grid.h, grid.plane, grid.layers
+    via_step = via_cost * astar.STRAIGHT
+    routable = list(routable) if routable is not None else [True] * nlayers
+    le = list(layer_extra) if layer_extra and any(layer_extra) else [0] * nlayers
+    de = [(e * astar.DIAGONAL + astar.STRAIGHT // 2) // astar.STRAIGHT for e in le]
+    rel = list(relief) if relief and any(le) else None
+    if rel:
+        re_ = [e // relief_share for e in le]
+        rd = [(e * astar.DIAGONAL + astar.STRAIGHT // 2) // astar.STRAIGHT for e in re_]
+    soft = routed is not None and rippable is not None
+    necked = neck_owners is not None and bool(neck_region)
+
+    def passable(idx: int) -> bool:
+        in_neck = necked and idx in neck_region
+        o = neck_owners[idx] if in_neck else owners[idx]
+        if o == 0 or o == net or idx in goals:
+            return True
+        if soft:
+            pid = (neck_routed if in_neck and neck_routed is not None else routed)[idx]
+            return pid != 0 and rippable(pid)
+        return False
+
+    def extra(idx: int) -> int:
+        c = 0
+        if soft and owners[idx] not in (0, net) and routed[idx] != 0:
+            c += rip_penalty
+        if history is not None:
+            c += history[idx]
+        return c
+
+    reach2 = via_reach * via_reach
+    disc = [(dx, dy) for dx in range(-via_reach, via_reach + 1)
+            for dy in range(-via_reach, via_reach + 1) if dx * dx + dy * dy <= reach2]
+    disc_offsets = [l * plane + dy * w + dx for l in range(nlayers) for dx, dy in disc]
+
+    def via_ok(cx: int, cy: int, rest: int) -> bool:
+        if via_block[rest]:
+            return False
+        if cx < via_reach or cy < via_reach or cx >= w - via_reach or cy >= gh - via_reach:
+            return False
+        for off in disc_offsets:
+            i = rest + off
+            o = owners[i]
+            if o != 0 and o != net:
+                if soft and routed[i] != 0 and rippable(routed[i]):
+                    continue
+                return False
+        return True
+
+    use_move_state = turn_cost > 0
+    dist: Dict[Tuple[int, int], int] = {}
+    heap: List[Tuple[int, int, int]] = []
+    for s in sources:
+        state = (s, -1)
+        dist[state] = 0
+        heapq.heappush(heap, (0, s, -1))
+    while heap:
+        gc, idx, move = heapq.heappop(heap)
+        st = (idx, move)
+        if gc != dist.get(st, 1 << 60):
+            continue
+        if idx in goals:
+            return gc
+        layer, rest = divmod(idx, plane)
+        cy, cx = divmod(rest, w)
+        if not routable[layer]:
+            continue
+        base = layer * plane
+        horiz = horizontal[layer]
+        lx, dx_extra = le[layer], de[layer]
+        if rel and lx:
+            for rx0, ry0, rx1, ry1 in rel:
+                if rx0 <= cx <= rx1 and ry0 <= cy <= ry1:
+                    lx, dx_extra = re_[layer], rd[layer]
+                    break
+        for m, (dx, dy, diag) in enumerate(astar.MOVES):
+            nx, ny = cx + dx, cy + dy
+            if nx < 0 or ny < 0 or nx >= w or ny >= gh:
+                continue
+            nidx = base + ny * w + nx
+            if not passable(nidx):
+                continue
+            if diag:
+                if not (passable(base + cy * w + nx) and passable(base + ny * w + cx)):
+                    continue
+                step = astar.DIAGONAL + dx_extra
+            else:
+                along = (dy == 0) if horiz else (dx == 0)
+                step = (astar.STRAIGHT if along else astar.AGAINST_STRAIGHT) + lx
+            if move != -1 and move != m:
+                step += turn_cost
+            ng = gc + step + extra(nidx)
+            nst = (nidx, m if use_move_state else -1)
+            if ng < dist.get(nst, 1 << 60):
+                dist[nst] = ng
+                heapq.heappush(heap, (ng, nidx, nst[1]))
+        if allow_vias and nlayers > 1 and via_ok(cx, cy, rest):
+            for other in range(nlayers):
+                if other == layer or not routable[other]:
+                    continue
+                nidx = other * plane + rest
+                if (via_goals_only and nidx not in goals) or not passable(nidx):
+                    continue
+                ng = gc + via_step + extra(nidx)
+                nst = (nidx, 8 if use_move_state else -1)
+                if ng < dist.get(nst, 1 << 60):
+                    dist[nst] = ng
+                    heapq.heappush(heap, (ng, nidx, nst[1]))
+    return None
+
+
+def _compute_h_values(
+    grid: Grid,
+    goals: Set[int],
+    anchors: Sequence[Tuple[int, int]],
+    horizontal: Sequence[bool],
+    via_cost: int,
+    allow_vias: bool,
+    routable: Optional[Sequence[bool]] = None,
+    layer_extra: Optional[Sequence[int]] = None,
+    relief: Optional[Sequence[Tuple[int, int, int, int]]] = None,
+    relief_share: int = 4,
+    via_goals_only: bool = False,
+    goal_bounds: Optional[Tuple[int, int, int, int]] = None,
+) -> Dict[int, int]:
+    """Evaluate the heuristic formula mirroring astar._route on every grid cell."""
+    w, gh, plane, nlayers = grid.w, grid.h, grid.plane, grid.layers
+    via_step = via_cost * astar.STRAIGHT
+    eff_via = via_step if via_step > 0 else 0
+    can_via = bool(allow_vias and nlayers > 1)
+    routable = list(routable) if routable is not None else [True] * nlayers
+    le = list(layer_extra) if layer_extra and any(layer_extra) else [0] * nlayers
+    de = [(e * astar.DIAGONAL + astar.STRAIGHT // 2) // astar.STRAIGHT for e in le]
+    rel = list(relief) if relief and any(le) else None
+    if rel:
+        re_ = [e // relief_share for e in le]
+        rd = [(e * astar.DIAGONAL + astar.STRAIGHT // 2) // astar.STRAIGHT for e in re_]
+    goal_layers = [False] * nlayers
+    for g_idx in goals:
+        goal_layers[g_idx // plane] = True
+    num_goal_layers = sum(1 for flag in goal_layers if flag)
+
+    x_l, y_l, d_l, dx_l, dy_l = [], [], [], [], []
+    for l_idx in range(nlayers):
+        min_e = max(0, re_[l_idx] if rel else le[l_idx])
+        min_de = max(0, rd[l_idx] if rel else de[l_idx])
+        s_c, a_c, d_c = astar.STRAIGHT + min_e, astar.AGAINST_STRAIGHT + min_e, astar.DIAGONAL + min_de
+        xl, yl = (s_c, a_c) if horizontal[l_idx] else (a_c, s_c)
+        x_l.append(xl)
+        y_l.append(yl)
+        d_l.append(d_c)
+        dx_l.append(d_c - xl)
+        dy_l.append(d_c - yl)
+    r_idx = [l_idx for l_idx in range(nlayers) if routable[l_idx]]
+    x_g = min(x_l[l] for l in r_idx) if r_idx else astar.STRAIGHT
+    y_g = min(y_l[l] for l in r_idx) if r_idx else astar.STRAIGHT
+    d_g = min(d_l[l] for l in r_idx) if r_idx else astar.DIAGONAL
+    dx_g, dy_g = d_g - x_g, d_g - y_g
+
+    raw_anchors = list(anchors)
+    per_layer = None
+    if goal_bounds is not None:
+        g_tgt = (True, tuple(goal_bounds))
+    elif not raw_anchors:
+        by_l: List[Set[Tuple[int, int]]] = [set() for _ in range(nlayers)]
+        all_g: Set[Tuple[int, int]] = set()
+        for g_idx in goals:
+            gl, rest = divmod(g_idx, plane)
+            gy, gx = divmod(rest, w)
+            by_l[gl].add((gx, gy))
+            all_g.add((gx, gy))
+        per_layer = [(False, tuple(s)) if s else None for s in by_l]
+        g_tgt = (False, tuple(all_g))
+    else:
+        by_l = [set() for _ in range(nlayers)]
+        all_g = set()
+        for g_idx in goals:
+            gl, rest = divmod(g_idx, plane)
+            gy, gx = divmod(rest, w)
+            by_l[gl].add((gx, gy))
+            all_g.add((gx, gy))
+        if num_goal_layers >= 2 and all_g.issubset(set(raw_anchors)):
+            per_layer = [(False, tuple(s)) if s else None for s in by_l]
+            g_tgt = (False, tuple(all_g))
+        else:
+            g_tgt = (False, tuple(raw_anchors))
+
+    use_via_cap = not (not can_via or (via_goals_only and num_goal_layers == 1))
+    via_cap = eff_via if num_goal_layers > 1 else 2 * eff_via
+
+    def dist(cx: int, cy: int, tgt: Tuple[bool, tuple], xc: int, yc: int, dxc: int, dyc: int) -> int:
+        is_box, data = tgt
+        if is_box:
+            x0, y0, x1, y1 = data
+            dx = x0 - cx if cx < x0 else (cx - x1 if cx > x1 else 0)
+            dy = y0 - cy if cy < y0 else (cy - y1 if cy > y1 else 0)
+            return (xc * dx + dxc * dy) if dx >= dy else (yc * dy + dyc * dx)
+        return min(
+            (xc * abs(ax - cx) + dxc * abs(ay - cy))
+            if abs(ax - cx) >= abs(ay - cy)
+            else (yc * abs(ay - cy) + dyc * abs(ax - cx))
+            for ax, ay in data
+        )
+
+    out: Dict[int, int] = {}
+    for l_idx in range(nlayers):
+        for cy in range(gh):
+            for cx in range(w):
+                idx = grid.index(l_idx, cx, cy)
+                if not goal_layers[l_idx]:
+                    out[idx] = (1 << 50) if not can_via else dist(cx, cy, g_tgt, x_g, y_g, dx_g, dy_g) + eff_via
+                else:
+                    tl = per_layer[l_idx] if per_layer is not None else g_tgt
+                    dl = dist(cx, cy, tl, x_l[l_idx], y_l[l_idx], dx_l[l_idx], dy_l[l_idx])
+                    if not use_via_cap:
+                        out[idx] = dl
+                    else:
+                        vc = dist(cx, cy, g_tgt, x_g, y_g, dx_g, dy_g) + via_cap
+                        out[idx] = dl if dl <= vc else vc
+    return out
+
+
+class Astar3DHeuristicTests(unittest.TestCase):
+    def _assert_matches_oracle(
+        self,
+        grid: Grid,
+        owners,
+        via_block: bytearray,
+        sources: Set[int],
+        goals: Set[int],
+        anchors: Sequence[Tuple[int, int]],
+        horizontal: Sequence[bool],
+        via_cost: int,
+        allow_vias: bool = True,
+        via_reach: int = 0,
+        turn_cost: int = 0,
+        routable: Optional[Sequence[bool]] = None,
+        layer_extra: Optional[Sequence[int]] = None,
+        relief: Optional[Sequence[Tuple[int, int, int, int]]] = None,
+        via_goals_only: bool = False,
+        goal_bounds: Optional[Tuple[int, int, int, int]] = None,
+        routed=None,
+        rippable=None,
+        rip_penalty: int = 0,
+        history=None,
+        neck_owners=None,
+        neck_region: Optional[Set[int]] = None,
+        neck_routed=None,
+        msg: str = "",
+    ) -> Optional[List[int]]:
+        expected = _dijkstra_oracle(
+            grid, owners, via_block, 1, sources, goals, horizontal, via_cost, allow_vias, via_reach,
+            turn_cost=turn_cost, routable=routable, layer_extra=layer_extra, relief=relief,
+            via_goals_only=via_goals_only, routed=routed, rippable=rippable, rip_penalty=rip_penalty,
+            history=history, neck_owners=neck_owners, neck_region=neck_region, neck_routed=neck_routed,
+        )
+        path = astar.route(
+            grid, owners, via_block, 1, sources, goals, anchors, horizontal, via_cost, allow_vias,
+            via_reach, 200_000, turn_cost=turn_cost, routable=routable, layer_extra=layer_extra,
+            relief=relief, via_goals_only=via_goals_only, goal_bounds=goal_bounds,
+            routed=routed, rippable=rippable, rip_penalty=rip_penalty, history=history,
+            neck_owners=neck_owners, neck_region=neck_region, neck_routed=neck_routed,
+        )
+        if expected is None:
+            self.assertIsNone(path, msg)
+            return None
+        self.assertIsNotNone(path, msg)
+        actual = _path_cost(
+            grid, path, horizontal, via_cost, turn_cost=turn_cost, layer_extra=layer_extra,
+            relief=relief, soft_owners=owners if routed is not None else None,
+            soft_routed=routed, rip_penalty=rip_penalty, net=1, history=history,
+        )
+        self.assertEqual(actual, expected, f"{msg}: astar={actual} != dijkstra={expected}")
+        return path
+
+    def test_cross_layer_randomized_matches_dijkstra(self):
+        rng = random.Random(101)
+        for trial in range(25):
+            nlayers = rng.choice([2, 3, 4])
+            w, h = 24, 18
+            grid = Grid(0, 0, PITCH, w, h, nlayers)
+            owners = grid.new_owner_map()
+            for l_idx in range(nlayers):
+                for _ in range(rng.randint(15, 45)):
+                    owners[grid.index(l_idx, rng.randrange(w), rng.randrange(h))] = BLOCKED
+            horizontal = [rng.choice([True, False]) for _ in range(nlayers)]
+            via_cost = rng.choice([0, 2, 10, 25, 60])
+            sl = rng.randrange(nlayers)
+            gl = (sl + rng.randint(1, nlayers - 1)) % nlayers
+            sx, sy = rng.randrange(w), rng.randrange(h)
+            gx, gy = rng.randrange(w), rng.randrange(h)
+            src = grid.index(sl, sx, sy)
+            dst = grid.index(gl, gx, gy)
+            owners[src] = 0
+            owners[dst] = 0
+            self._assert_matches_oracle(
+                grid, owners, bytearray(grid.plane), {src}, {dst}, [(gx, gy)],
+                horizontal, via_cost, msg=f"cross_trial_{trial}",
+            )
+
+    def test_same_layer_against_preferred_zero_and_two_via_regimes(self):
+        # Regime 1: short against-preferred run -> 0-via anisotropic path wins.
+        grid = Grid(0, 0, PITCH, 20, 40, 2)
+        owners = grid.new_owner_map()
+        src, dst = grid.index(0, 10, 2), grid.index(0, 10, 20)
+        path_short = self._assert_matches_oracle(
+            grid, owners, bytearray(grid.plane), {src}, {dst}, [(10, 20)],
+            [True, False], via_cost=25, msg="against_short_0via",
+        )
+        self.assertTrue(all(c // grid.plane == 0 for c in path_short))
+
+        # Regime 2: long against-preferred run -> 2-via orthogonal-layer shortcut wins!
+        grid2 = Grid(0, 0, PITCH, 20, 160, 2)
+        owners2 = grid2.new_owner_map()
+        src2, dst2 = grid2.index(0, 10, 5), grid2.index(0, 10, 145)
+        path_long = self._assert_matches_oracle(
+            grid2, owners2, bytearray(grid2.plane), {src2}, {dst2}, [(10, 145)],
+            [True, False], via_cost=25, msg="against_long_2via",
+        )
+        self.assertTrue(any(c // grid2.plane == 1 for c in path_long))
+
+    def test_mixed_layer_goals_different_coordinates(self):
+        grid = Grid(0, 0, PITCH, 30, 24, 3)
+        owners = grid.new_owner_map()
+        src = grid.index(0, 3, 12)
+        g0 = grid.index(0, 25, 22)
+        g2 = grid.index(2, 22, 4)
+        for anchors in ([(25, 22), (22, 4)], []):
+            self._assert_matches_oracle(
+                grid, owners, bytearray(grid.plane), {src}, {g0, g2}, anchors,
+                [True, False, True], via_cost=30, msg=f"mixed_anchors_{bool(anchors)}",
+            )
+
+    def test_layer_extra_uniform_and_with_relief(self):
+        grid = Grid(0, 0, PITCH, 28, 22, 4)
+        owners = grid.new_owner_map()
+        src = grid.index(0, 2, 2)
+        dst = grid.index(3, 25, 19)
+        le = [0, 8, 8, 0]
+        self._assert_matches_oracle(
+            grid, owners, bytearray(grid.plane), {src}, {dst}, [(25, 19)],
+            [True, False, True, False], via_cost=20, layer_extra=le, msg="layer_extra_uniform",
+        )
+        self._assert_matches_oracle(
+            grid, owners, bytearray(grid.plane), {src}, {dst}, [(25, 19)],
+            [True, False, True, False], via_cost=20, layer_extra=le,
+            relief=[(6, 6, 20, 16)], msg="layer_extra_relief",
+        )
+
+    def test_via_goals_only_goal_bounds_and_no_vias(self):
+        grid = Grid(0, 0, PITCH, 28, 22, 3)
+        owners = grid.new_owner_map()
+        src = grid.index(0, 2, 2)
+        dst_l2 = grid.index(2, 22, 18)
+        self._assert_matches_oracle(
+            grid, owners, bytearray(grid.plane), {src}, {dst_l2}, [(22, 18)],
+            [True, False, True], via_cost=25, via_goals_only=True, msg="via_goals_only",
+        )
+        goals = {grid.index(2, x, y) for x in (20, 24) for y in (14, 18)}
+        self._assert_matches_oracle(
+            grid, owners, bytearray(grid.plane), {src}, goals, [(20, 14)],
+            [True, False, True], via_cost=25, goal_bounds=(20, 14, 24, 18), msg="goal_bounds",
+        )
+        self._assert_matches_oracle(
+            grid, owners, bytearray(grid.plane), {src}, {dst_l2}, [(22, 18)],
+            [True, False, True], via_cost=25, allow_vias=False, msg="no_vias_cross",
+        )
+        dst_l0 = grid.index(0, 22, 18)
+        self._assert_matches_oracle(
+            grid, owners, bytearray(grid.plane), {src}, {dst_l0}, [(22, 18)],
+            [True, False, True], via_cost=25, allow_vias=False, msg="no_vias_same",
+        )
+
+    def test_soft_history_neck_and_turn_cost(self):
+        grid = Grid(0, 0, PITCH, 24, 18, 2)
+        owners = grid.new_owner_map()
+        neck_owners = grid.new_owner_map()
+        routed = array("i", [0]) * grid.size
+        history = array("i", [0]) * grid.size
+        for y in range(18):
+            idx = grid.index(0, 12, y)
+            owners[idx] = 2
+            routed[idx] = 7
+            history[idx] = 30
+        neck_region = {grid.index(0, x, y) for x in range(10, 15) for y in range(7, 11)}
+        src, dst = grid.index(0, 2, 9), grid.index(1, 21, 9)
+        self._assert_matches_oracle(
+            grid, owners, bytearray(grid.plane), {src}, {dst}, [(21, 9)],
+            [True, False], via_cost=20, turn_cost=2, routed=routed,
+            rippable=lambda pid: pid == 7, rip_penalty=400, history=history,
+            neck_owners=neck_owners, neck_region=neck_region, msg="soft_history_neck_turn",
+        )
+
+    def test_via_lead_uses_2d_distance_not_3d_via_step(self):
+        # Cross-layer goal is only 2 cells away in 2D, but via_step is 250 (> lead_cost=50).
+        # If near_end used the 3D heuristic, a via would be wrongly allowed at the source.
+        grid = Grid(0, 0, PITCH, 16, 16, 2)
+        owners = grid.new_owner_map()
+        src = grid.index(0, 6, 8)
+        dst = grid.index(1, 8, 8)
+        path = astar.route(
+            grid, owners, bytearray(grid.plane), 1, {src}, {dst}, [(8, 8)],
+            [True, False], via_cost=25, allow_vias=True, via_reach=0,
+            max_expansions=50_000, turn_cost=0, via_lead=5,
+        )
+        self.assertIsNotNone(path)
+        via_idx = next(i for i in range(len(path) - 1) if path[i] // grid.plane != path[i + 1] // grid.plane)
+        _, vx, vy = grid.unpack(path[via_idx])
+        dx, dy = abs(vx - 8), abs(vy - 8)
+        dist_2d = astar.STRAIGHT * max(dx, dy) + (astar.DIAGONAL - astar.STRAIGHT) * min(dx, dy)
+        self.assertGreaterEqual(dist_2d, 5 * astar.STRAIGHT)
+
+    def test_edge_consistency_all_transitions(self):
+        grid = Grid(0, 0, PITCH, 14, 10, 3)
+        horizontal = [True, False, True]
+        via_cost = 25
+        via_step = via_cost * astar.STRAIGHT
+        le = [0, 8, 0]
+        de = [(e * astar.DIAGONAL + astar.STRAIGHT // 2) // astar.STRAIGHT for e in le]
+        rel = [(3, 3, 9, 7)]
+        re_ = [e // 4 for e in le]
+        rd = [(e * astar.DIAGONAL + astar.STRAIGHT // 2) // astar.STRAIGHT for e in re_]
+        goals = {grid.index(0, 11, 2), grid.index(2, 2, 8)}
+        anchors = [(11, 2), (2, 8)]
+        hv = _compute_h_values(
+            grid, goals, anchors, horizontal, via_cost, True,
+            layer_extra=le, relief=rel,
+        )
+        for g in goals:
+            self.assertEqual(hv[g], 0)
+        for l_idx in range(grid.layers):
+            for cy in range(grid.h):
+                for cx in range(grid.w):
+                    u = grid.index(l_idx, cx, cy)
+                    in_rel = any(x0 <= cx <= x1 and y0 <= cy <= y1 for x0, y0, x1, y1 in rel)
+                    lx = re_[l_idx] if in_rel else le[l_idx]
+                    dxe = rd[l_idx] if in_rel else de[l_idx]
+                    for dx, dy, diag in astar.MOVES:
+                        nx, ny = cx + dx, cy + dy
+                        if 0 <= nx < grid.w and 0 <= ny < grid.h:
+                            v = grid.index(l_idx, nx, ny)
+                            if diag:
+                                cost = astar.DIAGONAL + dxe
+                            else:
+                                along = (dy == 0) if horizontal[l_idx] else (dx == 0)
+                                cost = (astar.STRAIGHT if along else astar.AGAINST_STRAIGHT) + lx
+                            self.assertLessEqual(hv[u], cost + hv[v], (u, v, hv[u], cost, hv[v]))
+                    for other in range(grid.layers):
+                        if other != l_idx:
+                            v = grid.index(other, cx, cy)
+                            self.assertLessEqual(hv[u], via_step + hv[v], (u, v, hv[u], via_step, hv[v]))
+
+
+if __name__ == "__main__":
+    unittest.main()
