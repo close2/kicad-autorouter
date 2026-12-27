@@ -806,7 +806,7 @@ class Router:
         }
 
     def _search(self, conn: Connection, via_cost: int, cap: int, soft: bool, cancelled,
-                only_layer: Optional[int] = None):
+                only_layer: Optional[int] = None, max_length: float = 0.0):
         net = self.p.nets[conn.net]
         owners = self.p.owners[self._key(conn)]
         a_cells, a_anchors = self._component(conn.net, conn.a)
@@ -843,7 +843,7 @@ class Router:
         # cells to check around a via centre: the barrel beyond the track half
         # width, plus one cell because the check samples cell centres
         via_reach = max(0, int(math.ceil((net.rules.via_diameter - width) / 2 / self.grid.pitch))) + 1
-        kwargs = {}
+        kwargs = {"max_length": max_length} if max_length else {}
         if soft:
             kwargs = {"routed": self.routed[self._key(conn)],
                       "rippable": lambda pid: self._rippable(pid, conn),
@@ -969,7 +969,7 @@ class Router:
         for layer in (0, grid.layers - 1):
             if not self.routable[layer]:
                 continue
-            flat = self._search(conn, 0, flat_cap, False, cancelled, only_layer=layer)
+            flat = self._search(conn, 0, flat_cap, False, cancelled, only_layer=layer, max_length=limit)
             if not flat:
                 continue
             length = 0.0

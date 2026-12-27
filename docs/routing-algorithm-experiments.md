@@ -179,6 +179,27 @@ Eleven routed boards from KiCad's own [`demos`](https://gitlab.com/kicad/code/ki
 
 Two of these are bug fixes, not search gains: `complex_hierarchy` has teardrops (each net with one was taken for a plane net and left unrouted), and `kit-dev-coldfire` has a renamed copper layer (KiCad aborted the process when a tuning pattern named it). Without those two, opens go 95 -> 90. Track length and vias are not better: +0.6% length and +31 vias (+3.0%) over the nine boards both versions finish, `complex_hierarchy` aside.
 
+### 3.5 Length-bounded flat retry
+
+After a route that changes layers, the router searches each outer layer alone and takes that flat route only if it is no longer than 1.25 times the straight distance plus 2 mm. On the congested demo boards about half of all expansions went into these retries, most of them wandering far past that length before giving up. The search now gets the limit (`max_length`): it does not expand a cell whose straight distances to the sources and to the goals add up to more. Every path through such a cell is too long, so no acceptable route is lost; `tests/test_length_bound.py` checks that on random grids.
+
+Same boards and settings as 3.4. Section 3.4's code is the baseline; boards not listed give the same opens, errors and vias.
+
+| Board | Open | New errors | Length (mm) | Vias |
+|---|---:|---:|---:|---:|
+| kit-dev-coldfire | 50 -> **40** | 0 -> 0 | 4992 -> 5514 | 388 -> 428 |
+| One-Air-Max | 7 -> **6** | 199 -> 199 | 3064 -> 3219 | 359 -> 373 |
+| interf_u | 33 -> **32** | 2 -> 3 | 3672 -> 3766 | 80 -> 81 |
+| All eleven | 143 -> **131** | 202 -> 203 | 19878 -> 20650 | 1444 -> 1499 |
+
+The gain comes from boards that run out of time: the expansions saved go to connections that were never tried, and those add the length and vias. The extra error on `interf_u` is a ground pad left with one thermal spoke.
+
+Tried with it and not kept:
+
+- Weighted A* (heuristic x1.5, x2, x3) for the rip-up searches, on six boards: 128, 122 and 124 opens against 126 unweighted, with no trend and up to five more errors on `interf_u`.
+- Half the expansion cap for the rip-up searches: 132 opens against 131, better on CM5_MINIMA_3 (12 against 13), worse on One-Air-Max (8 against 6).
+- A clean-up pass that rips and reroutes each finished connection when that is cheaper: no gain on most boards, and `pic_programmer` went from 1 to 4 opens.
+
 ## 4. Reproduction Commands
 
 ```bash
