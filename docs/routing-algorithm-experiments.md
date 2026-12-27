@@ -138,7 +138,7 @@ Per-group expansions (Baseline -> Final):
 | 2. Exp 1 + Exp 2 | 25/32 | 341,715 | 73 | 14 | 19 | 244.49 | 0 | 9/10 | 8 |
 | 3. Exp 1 + 2 + 3a (neck consistency) | 25/32 | 341,715 | 73 | 14 | 19 | 244.49 | 0 | 9/10 | 8 |
 | 4. Exp 1 + 2 + high-`g` + 3a + 3d | **27/32** | 365,019 | 75 | 12 | 26 | 280.44 | 0 | 9/10 | **7** (`PAIR_P` safe) |
-| **Final (+ 3c `rips` rollback)** | **27/32** | **298,483 (-76.1%)** | 80 | 23 | **25** | **261.38** | **0** | **9/10** | **7** (`PAIR_P` safe) |
+| **Final (+ 3c `rips` rollback)** | **27/32** | **298,597 (-76.1%)** | 80 | 23 | **25** | **261.38** | **0** | **9/10** | **7** (`PAIR_P` safe) |
 
 #### Isolated Experiment 3 Ablations (Measured on Exp 1 + Exp 2 + 3a, `+g` Tie-Break)
 
@@ -158,6 +158,26 @@ Per-group expansions (Baseline -> Final):
 | `3d_filter_3c_3b_both` | **REJECTED** | 25/32 | 913,216 | 63 | 60 | 19 | 243.94 | 7 | +167% expansions, zero completion gain. |
 
 Why escalating `history`/`rip_penalty` and immediate `_undo_rip` retries did not help here: raising congestion penalties without loosening `rip_limit` or geometry forces soft A* to detour farther around movable copper rather than finding genuinely lower-contention corridors, and retrying immediately after an undo doubles soft search cost on already-boxed pins while leaving the underlying rip-up acceptance rule unchanged. By contrast, exact 3D anisotropic lookahead, high-`g` plateau tie-breaking, neck-region consistency, non-ripping protected-group filtering, and `self.rips` rollback on undo each address a concrete mathematical or correctness defect with measurable gains.
+
+### 3.4 KiCad demo boards
+
+Eleven routed boards from KiCad's own [`demos`](https://gitlab.com/kicad/code/kicad/-/tree/master/demos), stripped of tracks and routed with `scripts/improve_bench.py --time-limit 4 --work-rate 85000 --wall-cap 0 --no-images --no-creepage`. Opens and errors are KiCad's DRC on the refilled result; errors the stripped board already had are left out.
+
+| Board | Connections | Open, `be2b9ec` | Open, this branch | New errors, `be2b9ec` | New errors, this branch |
+|---|---:|---:|---:|---:|---:|
+| CM5_MINIMA_3 | 212 | 13 | 13 | 0 | 0 |
+| One-Air-Max | 341 | 10 | **7** | 199 | 199 |
+| StickHub | 133 | 33 | 33 | 0 | 0 |
+| complex_hierarchy | 84 | 86 | **3** | 0 | 0 |
+| ecc83-pp | 14 | 0 | 0 | 0 | 0 |
+| ecc83-pp_v2 | 14 | 0 | 0 | 0 | 0 |
+| interf_u | 169 | 34 | **33** | 6 | **2** |
+| kit-dev-coldfire | 479 | crash | **50** | crash | 0 |
+| multichannel_mixer | 177 | 2 | 2 | 1 | 1 |
+| pic_programmer | 86 | 2 | **1** | 0 | 0 |
+| sonde xilinx | 48 | 1 | 1 | 0 | 0 |
+
+Two of these are bug fixes, not search gains: `complex_hierarchy` has teardrops (each net with one was taken for a plane net and left unrouted), and `kit-dev-coldfire` has a renamed copper layer (KiCad aborted the process when a tuning pattern named it). Without those two, opens go 95 -> 90. Track length and vias are not better: +0.6% length and +31 vias (+3.0%) over the nine boards both versions finish, `complex_hierarchy` aside.
 
 ## 4. Reproduction Commands
 
