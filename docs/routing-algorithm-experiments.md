@@ -200,6 +200,29 @@ Tried with it and not kept:
 - Half the expansion cap for the rip-up searches: 132 opens against 131, better on CM5_MINIMA_3 (12 against 13), worse on One-Air-Max (8 against 6).
 - A clean-up pass that rips and reroutes each finished connection when that is cheaper: no gain on most boards, and `pic_programmer` went from 1 to 4 opens.
 
+### 3.6 Plane-pad copper that can move
+
+The pads of plane nets get their vias, and ties to each other, before any signal is routed. That copper was then fixed for the rest of the job, because a rip-up could take a pad's via and find no room for it later (#6). On StickHub one 5.7 mm GND tie ran along the inside of a 45-degree TQFP's pin row and walled in the whole row.
+
+A signal with no other way may now rip such copper up. In the same attempt every plane pad that lost its way to the plane gets another via, or a tie to copper that reaches the plane. If one pad gets neither, the attempt is undone, so no pad pays for a signal.
+
+Same boards and settings as 3.4; section 3.5 is the baseline. Boards not listed keep the same opens and errors.
+
+| Board | Fixed (3.5) | Movable, pad served at once | Movable, no check |
+|---|---:|---:|---:|
+| StickHub | 33 | **16** | 12 |
+| CM5_MINIMA_3 | 13 | **11** | 9 |
+| One-Air-Max | 6 | 9 | 6 |
+| kit-dev-coldfire | 40 | 41 | 41 |
+| All eleven | 131 | **116** | 107 |
+
+New errors stay at 203; length goes from 20650 to 20571 mm and vias from 1499 to 1471. One-Air-Max gets worse by three connections and kit-dev-coldfire by one. Both run out of time, where any change to the order of work moves the result by a few connections. Without the check nine more connections are routed, and none of these boards strands a pad that was connected before, but nothing rules it out; the check stays because of #6.
+
+Tried and not kept:
+
+- Placing the new vias only after the rip-up rounds, and checking after each attempt that all waiting pads could still get one. Four versions gave 116 to 142 opens. On StickHub 33 pads can wait at once, and checking them used up the time of the finer second pass.
+- Leaving out the early ties: 130 opens while the vias stay fixed, 110 when they move unchecked.
+
 ## 4. Reproduction Commands
 
 ```bash

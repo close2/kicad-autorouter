@@ -439,12 +439,12 @@ sampled at about 0.3 mm to bound the extra memory. This is a bounded fallback, n
 guarantee that a blocked plane pad can be connected. Scoped raster windows
 include this reach when fanout is enabled.
 
-Early plane-pad fanout vias and their stubs are reserved through later signal
-passes by default (`preserve_plane_fanout=True`). The reservation lasts for the
-job and does not change KiCad item lock flags. Set it to `false` to allow
-signals to rip up early fanout and let the final pour pass try to restore it;
-restoration can fail when signals consume the available via sites. Existing
-editor-locked copper remains fixed in either mode.
+A signal with no other way through may take out an early plane-pad fanout via,
+its stub or a tie between plane pads. Each pad that loses its way to the plane
+gets another via or tie in the same step; if one cannot, the rip-up is undone.
+Set `preserve_plane_fanout=True` to keep all early fanout fixed through
+the signal passes; the reservation lasts for the job and does not change KiCad
+item lock flags. Existing editor-locked copper remains fixed in either mode.
 
 Repeated passes in one job share a bounded cache of board-outline and pad/arc
 raster geometry (`raster_cache_mb`, default 128 MB; zero disables it). Owner

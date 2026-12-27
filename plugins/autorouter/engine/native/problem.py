@@ -132,7 +132,8 @@ class NativeOptions:
     protect_pour_regions: bool = False  # reserve zone polygons for their own net, including mixed-net layers
     power_trunks_first: bool = False  # routed power nets with 4+ clusters precede single-ended signals
     fanout_first: bool = True       # drop the plane nets' pad vias before the signals are routed (decoupling first)
-    preserve_plane_fanout: bool = True  # keep early fanout vias/stubs fixed through later signal passes
+    preserve_plane_fanout: bool = False  # keep early fanout vias/stubs fixed through later signal passes; False: a
+    # signal with no other way may take one out, if the pad gets another via or tie at once
     fanout_first_every_pad: bool = True   # ...for every plane pad, even one an outer pour joins before the signals
     repair_islands_only: bool = False  # final refill: join isolated copper, no other routing
     pours_only: bool = False          # the pipeline's last pass: fanout/stitch, no signal routing

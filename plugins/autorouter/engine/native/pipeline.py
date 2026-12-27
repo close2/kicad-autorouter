@@ -433,8 +433,8 @@ def _run_job(board, options: NativeOptions, status, progress, on_path, on_remove
             # the sides the pads were left by, decided before those vias existed
             options = copy.copy(options)
             options.escape_sides = dict(problem0.escape_sides)
-            # Legacy mode lets signals rip up these vias and relies on the
-            # final pour pass to restore them; the default reserves their sites.
+            # A signal with no other way may rip these vias up; the router
+            # takes the rip-up back when a pad would be left without one.
             options.movable_uuids = job_items()
             if options.preserve_plane_fanout:
                 # These vias and their pad stubs reserve a usable plane outlet.

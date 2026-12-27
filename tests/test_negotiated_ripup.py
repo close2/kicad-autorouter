@@ -355,10 +355,9 @@ class NegotiatedRipupTests(unittest.TestCase):
                         f"gap {gap:.1f} nm < {rules.clearance} nm between {seg} and {pseg}",
                     )
 
-    def test_plane_via_in_the_only_corridor_is_ripped(self):
-        """The second soft search may cross a plane net's movable pad via; the
-        via must then be named as a blocker and ripped, or the search is for
-        nothing and the walled-in signal stays open."""
+    def _plane_via_in_the_only_corridor(self, pad_x, pad_y):
+        """A signal's only way is a gap in a wall, and a plane net's movable
+        pad via sits in it; the pad's exit is at (pad_x, pad_y)."""
         grid = Grid(0, 0, PITCH, 60, 41, 2)
         rules = NetRules(width=100_000, clearance=100_000, via_diameter=400_000, via_drill=200_000)
         own = grid.new_owner_map()
@@ -370,21 +369,100 @@ class NegotiatedRipupTests(unittest.TestCase):
             if not 18 <= y <= 22:
                 for layer in (0, 1):
                     own[grid.index(layer, 30, y)] = BLOCKED
-        spot = grid.index(0, 30, 20)
+        spot = grid.index(0, pad_x, pad_y)
         gnd = NetInfo(1, "GND", rules, route=False)
-        gnd.clusters = [Cluster(cells={spot}, anchors=[(30, 20)])]
-        gnd.endpoints[spot] = (grid.nm_x(30), grid.nm_y(20), grid.nm_x(30), grid.nm_y(20), 100_000)
+        gnd.clusters = [Cluster(cells={spot}, anchors=[(pad_x, pad_y)])]
+        gnd.endpoints[spot] = (grid.nm_x(pad_x), grid.nm_y(pad_y)) * 2 + (100_000,)
         start, end = grid.index(0, 5, 20), grid.index(0, 55, 20)
         sig = NetInfo(2, "SIG", rules)
         sig.clusters = [Cluster(cells={start}, anchors=[(5, 20)]), Cluster(cells={end}, anchors=[(55, 20)])]
         own[start] = own[end] = 2
+        track = [(0, grid.nm_x(pad_x), grid.nm_y(pad_y), grid.nm_x(30), grid.nm_y(20))] if pad_x != 30 else []
         problem.nets = {1: gnd, 2: sig}
-        via = RoutedPath(1, rules.width, [], [(grid.nm_x(30), grid.nm_y(20))], rules.via_diameter, rules.via_drill, pid=1)
+        via = RoutedPath(1, rules.width, track, [(grid.nm_x(30), grid.nm_y(20))], rules.via_diameter, rules.via_drill, pid=1)
         problem.existing = [ExistingPath(via, [], 0, [spot], [], pad_exits=[[spot]])]
         problem.connections = [Connection(2, 0, 1, 50)]
         removed = []
         result = router.Router(problem).run(on_remove=removed.append)
+        return result, removed
+
+    def test_plane_via_moves_when_its_pad_gets_another(self):
+        """The second soft search may cross a plane pad's via; the via is then
+        named as a blocker, ripped, and dropped elsewhere at once."""
+        result, removed = self._plane_via_in_the_only_corridor(42, 32)
         self.assertEqual((result.routed, len(result.failed), removed), (1, 0, [1]))
+        vias = [via for path in result.paths if path.net == 1 for via in path.vias]
+        self.assertEqual(len(vias), 1, "the pad has one via again")
+        self.assertNotEqual(vias[0], (30 * PITCH, 20 * PITCH))
+
+    def test_plane_via_stays_when_its_pad_would_lose_it(self):
+        """The pad itself sits in the gap: with the signal through, it has no
+        room for a via. The rip-up is undone and the signal stays open."""
+        result, _ = self._plane_via_in_the_only_corridor(30, 20)
+        self.assertEqual((result.routed, len(result.failed)), (0, 1))
+        self.assertEqual(result.failed_detail[0]["candidate_rejected"], "plane_pad_would_lose_its_via")
+        vias = [via for path in result.paths if path.net == 1 for via in path.vias]
+        self.assertEqual(vias, [(30 * PITCH, 20 * PITCH)], "the via is back where it was")
+
+    def test_two_pads_do_not_count_on_the_same_via_spot(self):
+        """Two plane pads lost their vias and a pocket has room for one: each
+        alone gets it, of both together one is reported."""
+        grid = Grid(0, 0, PITCH, 60, 41, 2)
+        rules = NetRules(width=100_000, clearance=100_000, via_diameter=400_000, via_drill=200_000)
+        own = grid.new_owner_map()
+        for cell in range(grid.size):
+            _, x, y = grid.unpack(cell)
+            if not (26 <= x <= 34 and 17 <= y <= 23):
+                own[cell] = BLOCKED
+        problem = RoutingProblem(grid, [LayerInfo(0, 0, "F.Cu", True), LayerInfo(1, 2, "B.Cu", False)],
+                                 {rules.key: own}, bytearray(grid.plane), {}, [], NativeOptions(pitch_mm=0.1))
+        pads = []
+        for code, x in ((1, 27), (2, 33)):
+            net = NetInfo(code, f"P{code}", rules, route=False)
+            spot = grid.index(0, x, 20)
+            net.clusters = [Cluster(cells={spot}, anchors=[(x, 20)])]
+            net.endpoints[spot] = (grid.nm_x(x), grid.nm_y(20)) * 2 + (100_000,)
+            problem.nets[code] = net
+            pads.append((code, spot))
+        for pad in pads:
+            rt = router.Router(problem)
+            rt.restore = [pad]
+            self.assertEqual((rt._new_outlets(0, None, None), rt.restore), (0, []))
+            before = dict(rt.paths)
+            self.assertEqual([path.outlet for path in before.values()], [True])
+            rt._undo_rip({}, (0, 0, 0), None, None)
+        rt.restore = list(pads)
+        self.assertEqual((rt._new_outlets(0, None, None), rt.restore), (1, pads[1:]))
+
+    def test_a_tie_goes_with_the_via_it_ends_on(self):
+        """A plane pad tied to another pad's new via is ripped with that via
+        and asks for an outlet again; it must not keep a track to nowhere."""
+        grid = Grid(0, 0, PITCH, 60, 41, 2)
+        rules = NetRules(width=100_000, clearance=100_000, via_diameter=400_000, via_drill=200_000)
+        own = grid.new_owner_map()
+        problem = RoutingProblem(grid, [LayerInfo(0, 0, "F.Cu", True), LayerInfo(1, 2, "B.Cu", False)],
+                                 {rules.key: own}, bytearray(grid.plane), {}, [], NativeOptions(pitch_mm=0.1))
+        net = NetInfo(1, "GND", rules, route=False)
+        pads = [grid.index(0, x, 20) for x in (40, 10)]
+        for spot in pads:
+            _, x, y = grid.unpack(spot)
+            net.clusters.append(Cluster(cells={spot}, anchors=[(x, y)]))
+            net.endpoints[spot] = (grid.nm_x(x), grid.nm_y(y)) * 2 + (100_000,)
+        problem.nets[1] = net
+        rt = router.Router(problem)
+        for x in range(40, 46):
+            problem.via_block[20 * grid.w + x] = 1                 # the via lands beside the pad, not on it
+        rt.restore = [(1, pads[0])]
+        self.assertEqual(rt._new_outlets(0, None, None), 0)
+        first = next(iter(rt.paths.values()))
+        (vx, vy), = first.path.vias
+        problem.via_block[:] = b"\1" * grid.plane          # no second via: the other pad can only be tied
+        rt.restore = [(1, pads[1])]
+        self.assertEqual(rt._new_outlets(0, None, None), 0)
+        tie = rt.paths[max(rt.paths)]
+        self.assertFalse(tie.path.vias)
+        rt._rip([first.pid], None)
+        self.assertEqual((rt.paths, sorted(rt.restore)), ({}, [(1, pad) for pad in sorted(pads)]))
 
 
 if __name__ == "__main__":

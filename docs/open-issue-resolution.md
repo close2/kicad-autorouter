@@ -307,6 +307,11 @@ that experiment did not demonstrate an improvement on the reporter snapshot.
 
 ### Retaining plane-pad outlets (#6)
 
+Update: the default is now `preserve_plane_fanout=False` with a check instead
+of a lock. A rip-up that would leave a plane pad without a via or tie is undone; see section 3.6 of
+[the routing experiments](routing-algorithm-experiments.md). The text below
+describes the lock, which remains available as an option.
+
 The early pour pass previously put all new plane vias/stubs in the movable job
 list. A later signal pass could remove them and the final pour pass had no
 guarantee of finding another site. `preserve_plane_fanout=True` now reserves

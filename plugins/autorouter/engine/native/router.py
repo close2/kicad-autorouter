@@ -177,6 +177,7 @@ class _Path:
         self.via_cells: List[int] = []
         self.joins: List[Tuple[int, int]] = [(conn.a, conn.b)]  # cluster pairs this path connects
         self.existing = False                                   # copper that was on the board already
+        self.outlet = False                                     # a plane pad's new way to its plane, for one a rip-up took
         self.pad_exits: List[List[int]] = []                    # existing piece: exit cells per pad it touches
         self.fixed_contacts: Set[Tuple[int, int, int]] = set()
         self.paired = paired                                   # half of a coupled pair: never ripped up
@@ -559,6 +560,7 @@ class Router:
         self.restore: List[Tuple[int, int]] = []
         self.ripped_existing: List[_Path] = []       # board pieces shove took out, in case they must come back
         self.revived: List[_Path] = []               # ...and board pieces a rolled-back rip-up put back
+        self._made: Optional[_Path] = None    # the last pad via or tie placed
         self._rip_planes = False          # the second tier of a rip-up search: plane vias may go too
         self.restore_possible = False     # ...there are such vias on the board
         self.fixed_contacts: Dict[int, Set[Tuple[int, int, int]]] = {}
@@ -1086,7 +1088,7 @@ class Router:
             return False
         if path.conn.net == for_conn.net:
             return True                       # own net's copper is never in the way
-        if path.existing and not self.p.nets[path.conn.net].route:
+        if path.outlet or path.existing and not self.p.nets[path.conn.net].route:
             # a plane net's pad via (this job's own): only when nothing else helps
             return self._rip_planes
         # a less important group does not push a pair, memory or high-speed
@@ -1293,9 +1295,9 @@ class Router:
             removed.append(path)
             if _DEBUG:
                 print(f"[rip] pid {pid} {self.p.nets[path.conn.net].name} existing={path.existing} vias={[(x/1e6, y/1e6) for x, y in path.path.vias]}", flush=True)
-            if path.existing and not self.p.nets[path.conn.net].route:
+            if path.outlet or path.existing and not self.p.nets[path.conn.net].route:
                 # a plane net's pad via from an earlier pass of this job: the
-                # pad gets its via back after the rip-up rounds, from its exits
+                # pad gets another once the ripped connections are back
                 self.shoved += 1
                 for exits in path.pad_exits:
                     if exits and (path.conn.net, exits[0]) not in self.restore:
@@ -1319,6 +1321,39 @@ class Router:
             self._rebuild_union(code)
         self._unclaim(removed)
         return conns
+
+    def _new_outlets(self, first: int, on_path, cancelled) -> int:
+        """Every plane pad ripped up since self.restore was `first` long gets
+        a via at once, or a tie to copper of its net that reaches the plane.
+        Returns how many pads got neither."""
+        waiting, placed = self.restore[first:], True
+        while waiting and placed:
+            still, placed = [], False
+            for code, cell in waiting:
+                exits = [cell] + self.p.fanout_alt.get(cell, [])
+                if not (any(self._fanout_via(code, e) for e in exits)
+                        or self._fanout_search(code, cell, cancelled)
+                        or any(self._tie_to_net(code, e, cancelled, wired_only=True) for e in exits)):
+                    still.append((code, cell))         # again once its neighbours have theirs: a tie may do then
+                    continue
+                placed = True
+                path = self._made
+                c = next((k for k, cl in enumerate(self.p.nets[code].clusters) if cell in cl.cells), 0)
+                path.conn = Connection(code, c, c, 0, rank=self.p.nets[code].rank)
+                path.joins = [(c, c)]
+                path.pad_exits = [exits]
+                path.outlet = True
+                # the via is part of it on every layer (between its two ends):
+                # a tie that ends there goes when it goes (_dependents)
+                path.cells = path.cells[:1] + [self.grid.index(li, self.grid.cell_x(x), self.grid.cell_y(y))
+                                               for x, y in path.path.vias for li in range(self.grid.layers)] \
+                    + (path.cells[1:] or path.cells)
+                self.paths[path.pid] = path
+                if on_path:
+                    on_path(path.path)
+            waiting = still
+        self.restore[first:] = waiting
+        return len(waiting)
 
     def _lost_fixed_contacts(self, before: Dict[int, _Path]) -> bool:
         """A reroute must still touch the fixed endpoints its removed pieces met."""
@@ -2864,7 +2899,7 @@ class Router:
                     out.append(grid.index(layer, cx, cy))
         return out
 
-    def _tie_to_net(self, code: int, cell: int, cancelled, short_only=False) -> Optional[RoutedPath]:
+    def _tie_to_net(self, code: int, cell: int, cancelled, short_only=False, wired_only=False) -> Optional[RoutedPath]:
         """Route from a pad exit to the nearest copper of the same net within
         a few millimetres: what a designer does when a GND pad has no room
         for its own via."""
@@ -2918,7 +2953,7 @@ class Router:
 
         cells = None
         self._tie_wired = False
-        candidates = (in_reach(wired),) if short_only else (in_reach(wired), in_reach(others))
+        candidates = (in_reach(wired),) if short_only or wired_only else (in_reach(wired), in_reach(others))
         for stage, goals in enumerate(candidates):
             if not goals:
                 continue
@@ -2943,7 +2978,7 @@ class Router:
         rp = RoutedPath(code, net.rules.width, segments, [], net.rules.via_diameter, net.rules.via_drill,
                         pid=self.next_pid)
         self.next_pid += 1
-        path = _Path(rp.pid, Connection(code, 0, 0, 0), rp, cells)
+        path = self._made = _Path(rp.pid, Connection(code, 0, 0, 0), rp, cells)
         self._claim(path)
         return rp
 
@@ -3052,7 +3087,7 @@ class Router:
                         net.rules.via_diameter, net.rules.via_drill, pid=self.next_pid)
         self.next_pid += 1
         fake = Connection(code, 0, 0, 0)
-        path = _Path(rp.pid, fake, rp, [cell])
+        path = self._made = _Path(rp.pid, fake, rp, [cell])
         self._claim(path)                       # vias and stubs become obstacles for later fanouts
         return rp
 
@@ -3104,7 +3139,7 @@ class Router:
         rp = RoutedPath(code, net.rules.width, segments, vias, net.rules.via_diameter, net.rules.via_drill,
                         pid=self.next_pid)
         self.next_pid += 1
-        path = _Path(rp.pid, Connection(code, 0, 0, 0), rp, cells)
+        path = self._made = _Path(rp.pid, Connection(code, 0, 0, 0), rp, cells)
         self._claim(path)
         return rp
 
@@ -3171,7 +3206,7 @@ class Router:
             watchdog.stage(f"{stage}{name}")       # timed; its stack logged if it stalls
             if progress:
                 # shove mode: the board's own movable pieces are paths too, not routes
-                routed = sum(not path.existing for path in self.paths.values())
+                routed = sum(not (path.existing or path.outlet) for path in self.paths.values())
                 progress(done, total, routed, len(failed), f"{stage}{name}")
 
         deadline = clock_started + opts.time_limit_s if opts.time_limit_s and opts.time_limit_s > 0 else None
@@ -3407,7 +3442,10 @@ class Router:
                 lost = [c for c in lost if self._find(c.net, c.a) != self._find(c.net, c.b)]
                 outside_loss = opts.scope != SCOPE_BOARD and any(c.net not in requested_nets for c in lost)
                 fixed_loss = self._lost_fixed_contacts(before)
-                if ((0 if won else 1) + len(lost) > 1 or outside_loss or fixed_loss) and all(len(self.p.nets[n].clusters) == k for n, k in sizes.items()):
+                costly = (0 if won else 1) + len(lost) > 1 or outside_loss or fixed_loss
+                undoable = all(len(self.p.nets[n].clusters) == k for n, k in sizes.items())
+                stranded = 0 if costly and undoable else self._new_outlets(marks[0], on_path, attempt)
+                if (costly or stranded) and undoable:
                     # more open than before: put the board back as it was (a
                     # reshuffle that costs nothing stays, it may make room).
                     # Scoped repair may not exchange its target for a broken
@@ -3415,6 +3453,7 @@ class Router:
                     self._undo_rip(before, marks, on_path, on_remove, before_rips=rips_before)
                     self.undone += 1
                     self.rejected_candidates[(conn.net, min(conn.a, conn.b), max(conn.a, conn.b))] = (
+                        "plane_pad_would_lose_its_via" if stranded else
                         "fixed_copper_contacts_would_be_lost" if fixed_loss else
                         "unrequested_connection_would_break" if outside_loss else "more_connections_would_be_open")
                     still.append(conn)
@@ -3698,7 +3737,7 @@ class Router:
         result.paths = [path.path for path in new_paths] + fanout_paths + stitch_paths + restored + list(revived.values())
         result.paired_pids = {pid for pid, path in self.paths.items() if path.paired}
         result.stitched = len(stitch_paths)
-        result.routed = len(new_paths)
+        result.routed = sum(not path.outlet for path in new_paths)
         result.shoved = self.shoved
         result.fanout = len(fanout_paths)
         result.pairs = getattr(self, "pairs_routed", 0)
