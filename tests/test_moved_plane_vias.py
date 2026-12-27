@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""A signal pass may take a plane pad's via only when the pad reaches its
-plane again. Two boards where the signal's one corridor runs through the via
-and every other way out for the pad leads off the plane: the via must stay,
-and the signal stays open (what `preserve_plane_fanout` does always).
+"""A signal pass may take a plane pad's via only when every pad that reached
+the plane through it still does. Boards where the signal's one corridor runs through the via
+and any other place for it leaves a pad off the plane: the via must stay, and
+the signal stays open (what `preserve_plane_fanout` does always).
 """
 import os
 import sys
@@ -92,9 +92,75 @@ def exposed_pad():
             area(0, 0, 40, 13.75), area(0, 15, 40, 30), area(0, 0, 18.75, 30), area(20, 0, 40, 30))])
 
 
+def no_vias(board, *rects):
+    """Rule areas on all four layers, in mm."""
+    for x0, y0, x1, y1 in rects:
+        rule = pcbnew.ZONE(board)
+        rule.SetIsRuleArea(True)
+        rule.SetDoNotAllowVias(True)
+        for what in ("ZoneFills", "CopperPour", "Tracks", "Pads", "Footprints"):
+            if hasattr(rule, "SetDoNotAllow" + what):
+                getattr(rule, "SetDoNotAllow" + what)(False)
+        layers = pcbnew.LSET()
+        for layer in (pcbnew.F_Cu, pcbnew.In1_Cu, pcbnew.In2_Cu, pcbnew.B_Cu):
+            layers.AddLayer(layer)
+        rule.SetLayerSet(layers)
+        rule.Outline().NewOutline()
+        for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
+            rule.Outline().Append(int(x * 1_000_000), int(y * 1_000_000))
+        board.Add(rule)
+
+
+def two_spots(spots, walls):
+    """GND on In2 with a +12V area over its right part, a GND pad C1 with
+    room for a via in x a..b (where SIG has to pass on B.Cu) and c..d."""
+    board, (gnd, v12, sig) = new_board("GND", "+12V", "SIG")
+    part(board, "J1", (1, 5, 15, gnd), (3, 34, 26, v12))
+    add_via(board, gnd, 5, 15)
+    add_via(board, v12, 34, 24)
+    part(board, "C1", (1, 20, 15, gnd))
+    for ref, y in (("TP0", 5), ("TP1", 25)):
+        back = pcbnew.LSET()
+        back.AddLayer(pcbnew.B_Cu)
+        back.AddLayer(pcbnew.B_Mask)
+        next(iter(part(board, ref, (1, 20, y, sig)).Pads())).SetLayerSet(back)
+    zone(board, gnd, pcbnew.In2_Cu, BOARD, 0)
+    zone(board, v12, pcbnew.In2_Cu, ((21.6, 2), (38, 2), (38, 28), (21.6, 28)), 1)
+    a, b, c, d = spots
+    no_vias(board, (0, 0, 40, 13.2), (0, 14.7, 40, 30), (0, 0, a, 30), (b, 0, c, 30), (d, 0, 40, 30))
+    return board, gnd, [dict(rect_nm=area(*w), layers=["B.Cu"]) for w in walls]
+
+
+def loose_patch():
+    """The other spot is on a GND patch on B.Cu that nothing joins to the
+    plane."""
+    board, gnd, walls = two_spots((19.5, 20.5, 22.6, 24.2),
+                                  ((0, 12, 19.45, 17), (20.55, 12, 21, 17), (20.55, 12, 40, 12.6)))
+    zone(board, gnd, pcbnew.B_Cu, ((21.8, 12), (26, 12), (26, 18), (21.8, 18)), 0)
+    return board, "GND", dict(layer_keepouts=walls, routable_layers=[True, False, False, True])
+
+
+def hangs_on_the_pour():
+    """C2, over the +12V area, reaches the plane through an F.Cu pour and the
+    via of C1. The other spot serves C1 but is outside that pour."""
+    board, gnd, walls = two_spots((17, 18.4, 19.5, 20.5),
+                                  ((20.55, 12, 40, 17), (18.7, 12, 19.45, 17), (0, 12, 19.45, 12.6)))
+    part(board, "C2", (1, 31, 9, gnd))
+    zone(board, gnd, pcbnew.F_Cu, ((19.3, 8), (32, 8), (32, 10), (20.7, 10), (20.7, 14.35), (19.3, 14.35)), 0)
+    return board, "GND", dict(layer_keepouts=walls)
+
+
+def free_to_move():
+    """The same corridor with nothing on the pour: the via moves over and SIG
+    gets through."""
+    board, _, walls = two_spots((17, 18.4, 19.5, 20.5),
+                                ((20.55, 12, 40, 17), (18.7, 12, 19.45, 17), (0, 12, 19.45, 12.6)))
+    return board, "GND", dict(layer_keepouts=walls)
+
+
 def main():
     failures = 0
-    for make in (split_plane, exposed_pad):
+    for make in (split_plane, exposed_pad, loose_patch, hangs_on_the_pour, free_to_move):
         board, plane, scene = make()
         fill(board)
         out = pipeline.run_job(board, NativeOptions(
@@ -104,6 +170,8 @@ def main():
         why = [d.get("candidate_rejected") for d in out.failed_detail]
         # the reason shows the signal did ask for the via's place
         ok = plane not in out.failed and apart == 1 and why == ["plane_pad_would_lose_its_via"]
+        if make is free_to_move:
+            ok = not out.failed and apart == 0
         print(f"{'ok  ' if ok else 'FAIL'} {make.__name__}: failed {out.failed}, unconnected {apart}, {why}")
         failures += not ok
     print("test_moved_plane_vias:", "FAILED" if failures else "all passed")

@@ -18,7 +18,7 @@ from autorouter.engine.native.problem import (  # noqa: E402
     LayerInfo,
     NativeOptions,
     NetInfo,
-    NetRules,
+    NetRules, PlaneLinks,
     RoutedPath,
     RoutingProblem,
 )
@@ -492,6 +492,36 @@ class NegotiatedRipupTests(unittest.TestCase):
         self.assertEqual((sorted(rt.paths), rt.restore), ([2], [(1, b)]))
         self.assertEqual(rt._new_outlets(0, before, None, None), 2, "pad B, and A's tie with it")
         self.assertEqual(sorted(rt.paths), [2], "no track was added")
+
+    def test_a_through_hole_pin_needs_no_new_outlet(self):
+        """An SMD pad is tied to a through-hole pin that stands in the plane.
+        When the tie is ripped only the pad waits, and another such pin does
+        for it; a pin that stands in no plane would not."""
+        for drilled, left in ((True, 0), (False, 1)):
+            grid = Grid(0, 0, PITCH, 60, 41, 2)
+            rules = NetRules(width=100_000, clearance=100_000, via_diameter=400_000, via_drill=200_000)
+            problem = RoutingProblem(grid, [LayerInfo(0, 0, "F.Cu", True), LayerInfo(1, 2, "B.Cu", False)],
+                                     {rules.key: grid.new_owner_map()}, bytearray(grid.plane), {}, [],
+                                     NativeOptions(pitch_mm=0.1))
+            net = problem.nets[1] = NetInfo(1, "GND", rules, route=False)
+            pad, pin, other = (grid.index(0, x, 20) for x in (20, 30, 8))
+            for spot, x in ((pad, 20), (pin, 30), (other, 8)):
+                net.clusters.append(Cluster(cells={spot}, anchors=[(x, 20)]))
+                net.endpoints[spot] = (grid.nm_x(x), grid.nm_y(20)) * 2 + (100_000,)
+            tie = RoutedPath(1, rules.width, [(0, grid.nm_x(20), grid.nm_y(20), grid.nm_x(30), grid.nm_y(20))], [],
+                             rules.via_diameter, rules.via_drill, pid=1)
+            problem.existing = [ExistingPath(tie, [], 0, [grid.index(0, x, 20) for x in range(20, 31)], [],
+                                             pad_exits=[[pad], [pin]], meets={1, 2})]
+            problem.plane_links[1] = PlaneLinks(
+                {1, 2}, {pad: 1, pin: 2, other: 2}, [], {pin: pin, other: other} if drilled else {})
+            problem.via_block[:] = b"\1" * grid.plane
+            rt = router.Router(problem)
+            before = dict(rt.paths)
+            rt._rip([1], None)
+            self.assertEqual(rt.restore, [(1, pad)] if drilled else [(1, pad), (1, pin)])
+            for x in range(28, 33):                                # the way back to the first pin is closed
+                problem.owners[rules.key][grid.index(0, x, 20)] = BLOCKED
+            self.assertEqual(rt._new_outlets(0, before, None, None) > 0, bool(left))
 
 
 if __name__ == "__main__":

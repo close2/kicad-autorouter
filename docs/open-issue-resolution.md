@@ -309,8 +309,8 @@ that experiment did not demonstrate an improvement on the reporter snapshot.
 
 Update: the default is now `preserve_plane_fanout=False` with a check instead
 of a lock. A rip-up is undone when a plane pad would lose its way to the plane:
-a via on another net's area, or a tie to copper that hangs on the same pad, does
-not count (`tests/test_moved_plane_vias.py`). See section 3.6 of
+a via on another net's area or on a loose patch of pour, or a tie to copper that
+hangs on the same pad, does not count (`tests/test_moved_plane_vias.py`). See section 3.6 of
 [the routing experiments](routing-algorithm-experiments.md). The text below
 describes the lock, which remains available as an option.
 

@@ -179,6 +179,7 @@ class _Path:
         self.existing = False                                   # copper that was on the board already
         self.outlet = False                                     # a plane pad's new way to its plane, for one a rip-up took
         self.on_plane = True                                    # a plane net's piece: a via of it lands on the plane
+        self.meets: Optional[Set[int]] = None                   # ...and the groups of PlaneLinks it joins, once asked for
         self.pad_exits: List[List[int]] = []                    # existing piece: exit cells per pad it touches
         self.fixed_contacts: Set[Tuple[int, int, int]] = set()
         self.paired = paired                                   # half of a coupled pair: never ripped up
@@ -580,7 +581,7 @@ class Router:
             path.joins = list(ex.joins)
             path.pad_exits = [list(e) for e in ex.pad_exits]
             path.fixed_contacts = set(ex.fixed_contacts)
-            path.on_plane = ex.on_plane
+            path.on_plane, path.meets = ex.on_plane, set(ex.meets)
             self.fixed_contacts.setdefault(ex.path.net, set()).update(ex.fixed_contacts)
             path.existing = True
             self.paths[path.pid] = path
@@ -1301,7 +1302,10 @@ class Router:
                 # a plane net's pad via from an earlier pass of this job: the
                 # pad gets another once the ripped connections are back
                 self.shoved += 1
+                links = self.p.plane_links.get(path.conn.net)
                 for exits in path.pad_exits:
+                    if links is not None and exits and exits[0] in links.drilled:
+                        continue                       # a through-hole pin stands in the plane itself
                     if exits and (path.conn.net, exits[0]) not in self.restore:
                         self.restore.append((path.conn.net, exits[0]))
             elif path.existing:
@@ -1324,16 +1328,17 @@ class Router:
         self._unclaim(removed)
         return conns
 
-    @staticmethod
-    def _on_plane(code: int, paths, waiting: Set[int]) -> Set[int]:
+    def _on_plane(self, code: int, paths, waiting: Set[int]) -> Set[int]:
         """The pids among these paths of a plane net that reach the plane:
-        the ones with a pad via that lands on it, and the ones joined to
-        those by a shared cell or a shared pad. A pad in `waiting` (primary
+        the ones with a pad via that lands on it or a through-hole pad that
+        stands in it, and the ones joined to those by a shared cell or pad. A pad in `waiting` (primary
         exit cells) has lost its own way there and joins nothing: a pin tied
         to an exposed pad does not give that pad a plane."""
         mine = [path for path in paths if path.conn.net == code]
         at: Dict[int, List[_Path]] = {}                # cell -> the paths on it
-        pad_of: Dict[int, int] = {}                    # exit cell -> its pad's primary exit
+        drilled = self.p.plane_links[code].drilled if code in self.p.plane_links else {}
+        pad_of: Dict[int, int] = dict(drilled)         # exit cell -> its pad's primary exit
+        in_plane = set(drilled.values())
         for path in mine:
             for exits in path.pad_exits:
                 for e in exits:
@@ -1344,7 +1349,8 @@ class Router:
             met[path.pid] = keys = [k for k in keys if k not in waiting]
             for k in keys:
                 at.setdefault(k, []).append(path)
-        todo = [path for path in mine if path.path.vias and path.on_plane and (path.outlet or path.existing)]
+        todo = [path for path in mine if path.path.vias and path.on_plane and (path.outlet or path.existing)
+                or not in_plane.isdisjoint(met[path.pid])]
         found = {path.pid for path in todo}
         while todo:
             for k in met[todo.pop().pid]:
@@ -1354,17 +1360,57 @@ class Router:
                         todo.append(other)
         return found
 
+    def _parted(self, code: int, before, after) -> int:
+        """How many groups of pads of a plane net the paths `before` joined,
+        with its pours and fixed copper, and the paths `after` do not. This
+        sees what no single pad's outlet shows: a pad that hangs on another
+        pad's via through an outer pour, a new via on a patch of pour that
+        nothing joins to the plane."""
+        links = self.p.plane_links.get(code)
+        if links is None:
+            return 0
+
+        def groups(paths) -> Dict[int, object]:
+            parent: Dict[object, object] = {}
+
+            def find(k):
+                parent.setdefault(k, k)
+                while parent[k] != k:
+                    parent[k] = parent[parent[k]]
+                    k = parent[k]
+                return k
+
+            for path in paths:
+                if path.conn.net != code:
+                    continue
+                if path.meets is None:
+                    path.meets = links.meets(path.path, path.cells)
+                here = find(("path", path.pid))
+                for k in [("cell", c) for c in path.cells] + list(path.meets):
+                    parent[find(k)] = here
+            return {pad: find(pad) for pad in links.pads}
+
+        was, now = groups(before), groups(after)
+        together: Dict[object, Set[object]] = {}
+        for pad, root in was.items():
+            together.setdefault(root, set()).add(now[pad])
+        return sum(len(parts) - 1 for parts in together.values())
+
     def _new_outlets(self, first: int, before: Dict[int, _Path], on_path, cancelled) -> int:
         """Every plane pad ripped up since self.restore was `first` long gets
         a via at once, or a tie to copper of its net that reaches the plane.
         Returns how many pads got neither, plus how many paths standing since
-        `before` lost the copper that led them to the plane."""
+        `before` lost the copper that led them to the plane and how many
+        groups of pads fell apart."""
         waiting, placed = self.restore[first:], True
-        codes = {code for code, _ in waiting}
+        codes = {path.conn.net for pid, path in before.items()
+                 if pid not in self.paths and not self.p.nets[path.conn.net].route} | {code for code, _ in waiting}
 
         def tie(code: int, cell: int, exits: List[int], open_pads: Set[int]) -> bool:
             on = self._on_plane(code, self.paths.values(), open_pads)
             goals = {c for pid in on for c in self.paths[pid].cells}
+            if code in self.p.plane_links:
+                goals.update(self.p.plane_links[code].drilled)
             return bool(goals) and any(self._tie_to_net(code, e, cancelled, goals=goals) for e in exits)
 
         while waiting and placed:
@@ -1404,6 +1450,7 @@ class Router:
             has = self._on_plane(code, self.paths.values(), {c for n, c in waiting if n == code})
             cut += sum(path.conn.net == code and pid not in has and (pid in had or path.outlet)
                        for pid, path in self.paths.items())
+            cut += self._parted(code, before.values(), self.paths.values())
         return len(waiting) + cut
 
     def _lost_fixed_contacts(self, before: Dict[int, _Path]) -> bool:

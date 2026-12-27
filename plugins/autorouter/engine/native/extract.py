@@ -23,7 +23,7 @@ from . import constraints
 from . import dru
 from . import watchdog
 from .grid import BLOCKED, BODY_LANE, Grid, OffsetCells, jog
-from .problem import (ExistingPath, Cluster, Connection, LayerInfo, NativeOptions, NetInfo, NetRules,
+from .problem import (ExistingPath, Cluster, Connection, LayerInfo, NativeOptions, NetInfo, NetRules, PlaneLinks,
                       RoutedPath, RoutingProblem, SCOPE_BOARD, SCOPE_SELECTION, SCOPE_SHEETS,
                       SIZE_AUTO, SIZE_CURRENT, SIZE_FIXED)
 
@@ -2843,6 +2843,8 @@ def extract(board, options: NativeOptions, status=None, *, bounds_nm=None) -> Ro
         except Exception:
             return 0
 
+    pour_room_cache: Dict[Tuple[int, int], Optional[object]] = {}
+
     def _pour_area(z, lid):
         """Where the zone's pour can lie on a layer: its outline less the
         fill (or, unfilled, the outline) of every zone of another net there
@@ -2885,6 +2887,7 @@ def extract(board, options: NativeOptions, status=None, *, bounds_nm=None) -> Ro
             erode = _erosion(z)
             if erode > 0:
                 area.Inflate(-erode, pcbnew.CORNER_STRATEGY_ALLOW_ACUTE_CORNERS, 5_000)
+            pour_room_cache[key] = area              # every piece, pockets too
             out = _main_pieces(area)
         except Exception:
             out = False                              # judged by the outline alone
@@ -3066,6 +3069,61 @@ def extract(board, options: NativeOptions, status=None, *, bounds_nm=None) -> Ro
             fanout_array_cells[exit_cell] = set(own_cells)
             fanout_array[exit_cell] = [(grid.cell_x(cxm + sx * qx), grid.cell_y(cym + sy * qy))
                                        for sx in (-1, 1) for sy in (-1, 1)]
+
+    def _plane_links(code: int, items):
+        """The PlaneLinks of a plane net, and a function giving the groups a
+        movable piece touches. Every pad of the net counts, also those with
+        no copper of this job: they may hang on another pad's via."""
+        net_pads = [p for p in board.GetPads() if p.GetNetCode() == code]
+        islands = []
+        for z in plane_zones.get(code, ()):
+            for lid in z.GetLayerSet().CuStack():
+                if lid not in layer_of:
+                    continue
+                room, grow = _pour_area(z, lid), _erosion(z)
+                room = pour_room_cache.get((id(z), lid)) if room is not False else None
+                if room is None:                         # the polygon work failed: the outline
+                    room, grow = z.Outline(), 0
+                for k in range(room.OutlineCount()):
+                    poly = pcbnew.SHAPE_POLY_SET(room.UnitSet(k))
+                    if grow > 0:                         # back to the edge the fill reaches
+                        poly.Inflate(grow, pcbnew.CORNER_STRATEGY_ALLOW_ACUTE_CORNERS, 5_000)
+                    b = poly.BBox()
+                    islands.append({"layer": lid, "poly": poly, "main": True,
+                                    "box": (b.GetX(), b.GetY(), b.GetRight(), b.GetBottom())})
+        moving = {str(item.m_Uuid.AsString()) for item in items}
+        stays = [item for item in board.GetTracks()
+                 if item.GetNetCode() == code and str(item.m_Uuid.AsString()) not in moving]
+        _, fixed, _ = _fixed_links(board, net_pads, stays, [], islands=islands)
+        anchors = fixed["anchors"]
+        group = {i: g for g, on in fixed["pads"].items() for i in on}
+        links = PlaneLinks(set(group.values()), {}, [])
+        for i, pad in enumerate(net_pads):
+            exits = _pad_exits(code, pad.GetPosition())
+            for e in exits:
+                links.at_exit[e] = group[i]
+            if pad.GetAttribute() == pcbnew.PAD_ATTRIB_PTH and any(_on_island(isl, pad) for isl in islands):
+                links.drilled.update((e, exits[0]) for e in exits)
+        for isl, anchor in zip(islands, anchors):        # _fixed_links lists the islands first
+            links.pours += [(layer_of[isl["layer"]], isl["box"], pts, holes, anchor["group"])
+                            for pts, holes in _poly_rings(isl["poly"])]
+        pad_boxes = [_bbox(p) for p in net_pads]
+        pad_buckets, anchor_buckets = _buckets(pad_boxes), _buckets([a["box"] for a in anchors])
+
+        def meets(piece_items) -> Set[int]:
+            out = set()
+            for item in piece_items:
+                box = _bbox(item)
+                out.update(group[i] for i in _near(pad_buckets, box)
+                           if _boxes_meet(box, pad_boxes[i]) and _touches_pad(net_pads[i], item))
+                for k in _near(anchor_buckets, box):
+                    a = anchors[k]
+                    if a["group"] not in out and _boxes_meet(box, a["box"]) \
+                            and (_on_island(a["island"], item) if "island" in a else _items_touch(item, a["item"])):
+                        out.add(a["group"])
+            return out
+
+        return links, meets
 
     def _lands_on_plane(code: int, vias) -> bool:
         """Is one of these vias where the net's pour can lie on some layer?"""
@@ -3427,6 +3485,7 @@ def extract(board, options: NativeOptions, status=None, *, bounds_nm=None) -> Ro
         wanted_strays = set(options.stray_pads)
         forced_strays = {(p.GetNetCode(), p.GetPosition().x, p.GetPosition().y) for p in board.GetPads()
                          if str(p.m_Uuid.AsString()) in wanted_strays}
+    plane_links: Dict[int, PlaneLinks] = {}
     for code, entries in pad_cells.items():
         net = nets[code]
         pads = [pad for pad, _, _, _, _ in entries]
@@ -3454,6 +3513,8 @@ def extract(board, options: NativeOptions, status=None, *, bounds_nm=None) -> Ro
             # knowing only the pads it touches (the plane joins the pads: no
             # connections to reroute, and no zone to pull every pad in)
             pieces = _movable_pieces(pads, movable[code], {}, layer_of)
+            if code in plane_zones:
+                plane_links[code], piece_meets = _plane_links(code, movable[code])
         elif options.shove:
             pieces = _movable_pieces(pads, movable.get(code, []), fixed, layer_of)
         if not options.shove:
@@ -3513,7 +3574,8 @@ def extract(board, options: NativeOptions, status=None, *, bounds_nm=None) -> Ro
             existing.append(ExistingPath(rp, list(zip(touched, touched[1:])), touched[0] if touched else -1,
                                          cells, piece["items"], [e for e in pad_exits if e],
                                          set(piece.get("fixed_contacts", ())),
-                                         net.route or _lands_on_plane(code, piece["vias"])))
+                                         net.route or _lands_on_plane(code, piece["vias"]),
+                                         piece_meets(piece["items"]) if code in plane_links else set()))
         if len(net.clusters) < 2:
             continue
 
@@ -3632,7 +3694,7 @@ def extract(board, options: NativeOptions, status=None, *, bounds_nm=None) -> Ro
                              pair_clearance=track_pair if rules is not None else None,
                              ring_free=ring_free if rules is not None else None,
                              net_via_blocks=net_via_blocks, fanout=fanout, fanout_alt=fanout_alt, fanout_goals=fanout_goals, fanout_far_goals=fanout_far_goals, fanout_strict=fanout_strict, fanout_array=fanout_array, fanout_array_cells=fanout_array_cells,
-                             tied_pad_cells=tied_pad_cells, fanout_tie_only=fanout_tie_only,
+                             tied_pad_cells=tied_pad_cells, fanout_tie_only=fanout_tie_only, plane_links=plane_links,
                              stitch=stitch, existing=existing, via_guard=via_guard,
                              lane_guard=lane_guard, site_guard=site_guard, board_vias=existing_vias)
     for fp in board.GetFootprints():
@@ -3838,7 +3900,7 @@ def _on_island(island, item) -> bool:
         return False
 
 
-def _fixed_links(board, pads, fixed_items, zones):
+def _fixed_links(board, pads, fixed_items, zones, islands=None):
     """Pads joined by copper the router may not move: overlapping pads, a
     piece of a zone's fill they sit on, a chain of fixed tracks and vias, and
     any mix of those: a pad's locked stub to a via in an inner-layer pour,
@@ -3849,7 +3911,7 @@ def _fixed_links(board, pads, fixed_items, zones):
     group, "pads": group -> pad indices}, the pad indices whose group
     reaches a main piece of fill)."""
     n = len(pads)
-    islands = _fill_islands(zones)
+    islands = _fill_islands(zones) if islands is None else islands   # (the caller's own pour pieces)
     m = len(islands)
     parent = list(range(n + m + len(fixed_items)))
 

@@ -206,19 +206,21 @@ The pads of plane nets get their vias, and ties to each other, before any signal
 
 A signal with no other way may now rip such copper up. In the same attempt every plane pad that lost its way to the plane gets another via, or a tie to copper that reaches the plane. If one pad gets neither, the attempt is undone.
 
-What counts as reaching the plane: a via where the net's own pour can lie (not one inside another net's area), or copper joined to such a via without passing through a pad that is still waiting. A pin tied to an exposed pad is therefore no way out for that pad. The attempt is also undone when copper it did not touch loses its way to the plane. A pin beside its part's exposed pad only gets a tie, and an exposed pad's via is only replaced by a via.
+What counts as reaching the plane: a via where the net's own pour can lie (not one inside another net's area), or copper joined to such a via without passing through a pad that is still waiting. A pin tied to an exposed pad is therefore no way out for that pad. A pin beside its part's exposed pad only gets a tie, and an exposed pad's via is only replaced by a via; if one rip-up takes several of its vias it gets one back, so it can end with fewer. A through-hole pin that stands in the plane needs nothing new.
+
+After that the attempt is checked as a whole: pads of the net that were joined before, by vias, tracks, pours or fixed copper, must still be joined, or it is undone. This covers a pad that hangs on another pad's via through an outer pour, and a new via on a patch of pour that nothing joins to the plane. Pours count as far as their outline lets them fill, less other nets' pours and keepouts. A signal that later cuts an outer pour is not foreseen here; that is left to the pour pass at the end, as with fixed vias.
 
 Same boards and settings as 3.4; section 3.5 is the baseline. Boards not listed keep the same opens and errors.
 
 | Board | Fixed (3.5) | Movable, pad served at once | Movable, no check |
 |---|---:|---:|---:|
-| StickHub | 33 | **17** | 12 |
+| StickHub | 33 | **22** | 12 |
 | CM5_MINIMA_3 | 13 | **11** | 9 |
 | One-Air-Max | 6 | 6 | 6 |
 | kit-dev-coldfire | 40 | 41 | 41 |
-| All eleven | 131 | **114** | 107 |
+| All eleven | 131 | **119** | 107 |
 
-New errors stay at 203; length goes from 20650 to 20587 mm and vias from 1499 to 1486. kit-dev-coldfire gets worse by one connection; like StickHub, One-Air-Max and CM5_MINIMA_3 it runs out of time, where any change to the order of work moves the result by a few connections (an earlier, looser check gave One-Air-Max 9 and 116 in all). Without the check seven more connections are routed, but nothing then keeps a plane pad connected; the check stays because of #6.
+New errors stay at 203; length goes from 20650 to 20599 mm and vias from 1499 to 1475. kit-dev-coldfire gets worse by one connection; like StickHub, One-Air-Max and CM5_MINIMA_3 it runs out of time, where any change to the order of work moves the result by a few connections (two looser checks, which could leave a pad off its plane, gave 116 and 114 in all). Without any check twelve more connections are routed, but nothing then keeps a plane pad connected; the check stays because of #6.
 
 Tried and not kept:
 
