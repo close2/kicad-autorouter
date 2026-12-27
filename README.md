@@ -7,12 +7,12 @@ with a built-in router, signal-integrity settings and an optional AI assistant.
 The built-in router runs locally using KiCad's board model; no external routing
 service or AI account is required.
 
-**Current release:** [0.5.15 — stable](https://github.com/hulryung/kicad-autorouter/releases/tag/v0.5.15)
+**Current release:** [0.5.16 — stable](https://github.com/hulryung/kicad-autorouter/releases/tag/v0.5.16)
 
 **KiCad:** 9 and 10 · **License:** [MIT](LICENSE)
 
 The documentation below describes the current `main` branch. Changes after
-0.5.15 require a source installation until the next release.
+0.5.16 require a source installation until the next release.
 
 ## What is implemented
 
@@ -28,6 +28,20 @@ The documentation below describes the current `main` branch. Changes after
 | Custom design rules | Clearance rules from the board's `.kicad_dru` (net class, net name and footprint conditions): an 8 mm HV-to-logic gap is kept while routing (cut back where the placement already puts pads closer, so they stay reachable), a fine-pitch part's relief lets its pins be reached. |
 | Board setup | A check of Board Setup and the project's net classes before routing (outline, minimums, fabrication rules, net class patterns that match no net, pairs and power nets left in Default, pre-defined sizes, unfilled zones) with fixes to tick and apply. |
 | Workflow | Live routing display, cancellation, undo through KiCad, persistent options, a pre-flight check before each run, per-board design intent and job logs. |
+
+### New in 0.5.16
+
+- A sheet-scoped run with no sheet ticked is refused before the board's
+  tracks are removed, not after. The **Remove** tooltip says that it removes
+  every track and via, locked ones and those outside the scope too.
+- An unreadable `<board>.autorouter.json` is kept instead of being overwritten
+  with defaults, and settings the page has no control for are preserved.
+- Guides with non-ASCII or long names no longer overwrite each other.
+- AI review: a DRC that did not run no longer counts as zero violations,
+  undoing a footprint flip restores its orientation, and Cancel works while a
+  large prompt is being sent.
+- When time runs out, the log says how many connections were never tried
+  ([#53](https://github.com/hulryung/kicad-autorouter/issues/53) stays open).
 
 ### New in 0.5.15
 
@@ -287,8 +301,8 @@ tab; settings and job logs remain in the [data folder](#data-folder).
 
 ### Install from a ZIP
 
-Download `kicad-autorouter-0.5.15.zip` from the
-[release page](https://github.com/hulryung/kicad-autorouter/releases/tag/v0.5.15),
+Download `kicad-autorouter-0.5.16.zip` from the
+[release page](https://github.com/hulryung/kicad-autorouter/releases/tag/v0.5.16),
 then choose **Plugin and Content Manager → Install from File…** and restart
 KiCad. The release and PCM repositories distribute the same ZIP.
 
@@ -300,8 +314,8 @@ KiCad. The release and PCM repositories distribute the same ZIP.
 - The optional AI assistant requires one of: an authenticated `codex` or `claude`
   CLI, or the `anthropic` / `openai` package in KiCad's Python with an API key.
   DRC feedback uses `kicad-cli`.
-- The plugin has macOS, Windows and Linux paths. The 0.5.15 release was tested
-  on **macOS with KiCad 10.0.8**; that is the verified release environment.
+- The plugin has macOS, Windows and Linux paths. The 0.5.16 release was tested
+  on **macOS with KiCad 10.0.9**; that is the verified release environment.
 
 ### 한국어 설치 요약
 
