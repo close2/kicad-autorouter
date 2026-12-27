@@ -56,6 +56,13 @@ for neighbour in (False, True):
     gap = min(tuning._seg_dist(ends(t), ends(other)) for t in board.GetTracks() if t.GetNetCode() == a.GetNetCode())
     assert gap >= WIDTH + CLEARANCE - 500, f"snapping pinched the neighbour: {gap / 1000 - 400:.1f} um"
 
+# a coupled pair's partner may run closer than the class clearance: a join
+# that brings the pair no closer is still snapped
+board, (a, b) = new_board()
+own = [track(board, a, 0, 0, 5, 0), track(board, a, 5, 0, 5.03, 0.005), track(board, a, 5.03, 0.005, 8, 2.975)]
+track(board, b, 0, -0.35, 5, -0.35)
+assert apply.snap_tiny_joins(board, own) == 1, "a pair at a narrow gap is snapped"
+
 # every bump that is said to fit clears a neighbour with its arcs as drawn
 board, (a, b) = new_board()
 run = track(board, a, 0, 0, 10, 0)
@@ -93,4 +100,11 @@ for slot in slots:
             assert gap >= CLEARANCE - 500, f"a meander arc comes {(CLEARANCE - gap) / 1000:.1f} um too close"
             checked += 1
 assert checked
+
+# a neighbour at exactly the clearance (a pair's partner) does not stop bumps on the free side
+board, (a, b) = new_board()
+run = track(board, a, 0, 0, 10, 0)
+track(board, b, 0, (WIDTH + CLEARANCE) / MM, 10, (WIDTH + CLEARANCE) / MM)
+slots = tuning._slots(tuning._Room(board), tuning._Run([run], (0, 0), (10 * MM, 0)), pitch, 200_000, 1_000_000, CLEARANCE, 0)
+assert slots and len({slot.side for slot in slots}) == 1, "a run beside its partner takes meanders on the free side"
 print("test_cleanup_clearance: snapped joins and meander arcs keep their clearance")

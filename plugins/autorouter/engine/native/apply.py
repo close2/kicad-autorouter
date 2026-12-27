@@ -648,8 +648,9 @@ def snap_tiny_joins(board, items, tiny: int = 100_000, reach: int = 100_000) -> 
 
     room = [None]
 
-    def keeps_clear(track, pts):
-        """The segments as they would lie, against every other net's copper."""
+    def keeps_clear(track, pts, before):
+        """The segments as they would lie, against every other net's copper
+        (no closer than the tracks `before`, where those are too close)."""
         if room[0] is None:
             from . import tuning
             room[0] = tuning._Room(board)
@@ -660,7 +661,7 @@ def snap_tiny_joins(board, items, tiny: int = 100_000, reach: int = 100_000) -> 
             clr = 0
         # 500 nm: the DRC's own epsilon (tracks laid at exactly the clearance)
         return room[0].clear(lid, [(int(round(x)), int(round(y))) for x, y in pts], track.GetWidth(), code,
-                             max(clr, room[0].min_clr, room[0].net_clearance(code)), skip=room[0].own_items(lid, code), slack=500)
+                             max(clr, room[0].min_clr, room[0].net_clearance(code)), skip=room[0].own_items(lid, code), slack=500, before=before)
 
     fixed = 0
     tried = set()
@@ -721,6 +722,7 @@ def snap_tiny_joins(board, items, tiny: int = 100_000, reach: int = 100_000) -> 
         chain_a, ka, pa = walk(uid(seg), s.x, s.y)
         chain_b, kb, pb = walk(uid(seg), e.x, e.y)
         chain = [uid(seg)] + chain_a + chain_b
+        before = [tracks[k] for k in chain + [ka, kb] if k]
 
         def far_end(k, node):
             t = tracks[k]
@@ -769,7 +771,7 @@ def snap_tiny_joins(board, items, tiny: int = 100_000, reach: int = 100_000) -> 
             if (x is not None and math.hypot(x[0] - pa[0], x[1] - pa[1]) <= reach
                     and math.hypot(x[0] - pb[0], x[1] - pb[1]) <= reach
                     and keeps_way(fa, pa, x) and keeps_way(fb, pb, x) and obtuse(x, fa, fb)
-                    and keeps_clear(tracks[ka], [fa, x]) and keeps_clear(tracks[kb], [x, fb])):
+                    and keeps_clear(tracks[ka], [fa, x], before) and keeps_clear(tracks[kb], [x, fb], before)):
                 move_end(ka, pa, x)
                 move_end(kb, pb, x)
                 drop(chain)
@@ -793,8 +795,8 @@ def snap_tiny_joins(board, items, tiny: int = 100_000, reach: int = 100_000) -> 
                     if t_along > 1000 and not obtuse(x, fixed_pt, f):
                         continue
                     score = math.hypot(x[0] - node[0], x[1] - node[1])
-                    if (best is None or score < best[0]) and keeps_clear(tracks[k], [f, x]) \
-                            and keeps_clear(seg, [x, fixed_pt]):
+                    if (best is None or score < best[0]) and keeps_clear(tracks[k], [f, x], before) \
+                            and keeps_clear(seg, [x, fixed_pt], before):
                         best = (score, x, t_along)
                 if best is None:
                     continue

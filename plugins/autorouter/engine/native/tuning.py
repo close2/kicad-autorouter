@@ -18,7 +18,6 @@ import pcbnew
 
 CHAMFER_LOSS = 8 - 4 * math.sqrt(2)          # per bump: 2A - CHAMFER_LOSS * c is the length it adds
 FILLET_LOSS = 8 - 2 * math.pi                # the same with each corner an arc of radius c
-ARC_BULGE = 1 - math.cos(math.pi / 8)        # a fillet past its two chords, per unit of radius
 MIN_FILLET = 20_000                          # smaller corners stay chamfered (an arc would be degenerate)
 ROUNDED = True                               # module default; tune(rounded=...) sets it per run
 _REMOVED: list = []                           # detached items when callers omit removed_sink
@@ -291,10 +290,26 @@ class _Room:
         """The net's own copper on a layer (for clear's skip)."""
         return [item for _, item, net, _ in self.items.get(lid, []) if net == code]
 
+    @staticmethod
+    def _gap(shape, tracks, limit: int) -> int:
+        """The smallest gap between a shape and these tracks, up to limit."""
+        old = [pcbnew.SHAPE_SEGMENT(t.GetStart(), t.GetEnd(), t.GetWidth()) for t in tracks]
+        old = [s for s in old if shape.Collide(s, limit)]
+        lo, hi = 0, limit
+        while old and lo < hi:
+            mid = (lo + hi + 1) // 2
+            if any(shape.Collide(s, mid) for s in old):
+                hi = mid - 1
+            else:
+                lo = mid
+        return lo if old else limit
+
     def clear(self, lid: int, pts: List[Tuple[int, int]], width: int, code: int, clr: int, skip=(),
-              slack: int = 0) -> bool:
+              slack: int = 0, before=()) -> bool:
         """Is the polyline pts (width wide) clear of everything at clr (less
-        slack: copper laid at exactly the clearance passes)?"""
+        slack: copper laid at exactly the clearance passes)? `before`: the
+        tracks it replaces. Where those are already closer to an item (a
+        coupled pair's partner at a narrow gap), coming no closer is enough."""
         segs = [pcbnew.SHAPE_SEGMENT(pcbnew.VECTOR2I(*pts[i]), pcbnew.VECTOR2I(*pts[i + 1]), width)
                 for i in range(len(pts) - 1)]
         xs = [p[0] for p in pts]
@@ -332,6 +347,8 @@ class _Room:
                     pass
                 need = max(need, self.net_clearance(net), self._rule_clearance(code, item, net, lid))
             need = max(0, need - slack)
+            if before and net != code:
+                need = self._gap(shape, before, need)
             for s in segs:
                 try:
                     if shape.Collide(s, need):
@@ -366,6 +383,24 @@ def _bump(ax, ay, ux, uy, nx, ny, x0: float, p: float, a: float, c: float) -> Li
             k = c / math.hypot(q0 - cx, q1 - cy)
             out.append(pt(cx + (q0 - cx) * k, cy + (q1 - cy) * k))
         out.append(pt(e0, e1))
+    return out
+
+
+def _tangents(pts: List[Tuple[int, int]], c: float) -> List[Tuple[int, int]]:
+    """A rounded bump's outline from outside its fillets of radius c: each
+    (start, middle, end) becomes start, the two points where the tangent at
+    the middle meets those at the ends, end. Nothing is added where the bump
+    leaves the run: that tangent is the run's own line."""
+    k = math.tan(math.pi / 8)
+    out = []
+    for i in range(0, len(pts), 3):
+        (sx, sy), (px, py), (ex, ey) = pts[i:i + 3]
+        # the square corner: from the chord's middle through the arc's, c / sqrt(2) out
+        mx, my = (sx + ex) / 2, (sy + ey) / 2
+        d = math.hypot(px - mx, py - my) or 1.0
+        qx, qy = mx + (px - mx) / d * c / math.sqrt(2), my + (py - my) / d * c / math.sqrt(2)
+        out += [(sx, sy), (int(round(sx + (qx - sx) * k)), int(round(sy + (qy - sy) * k))),
+                (int(round(ex + (qx - ex) * k)), int(round(ey + (qy - ey) * k))), (ex, ey)]
     return out
 
 
@@ -544,10 +579,12 @@ def _slots(room: _Room, track, p: float, amin: float, amax_cap: float, clr: int,
 
     def fits(a: float, nx: float, ny: float) -> bool:
         c = _extra(a, p)[1]
-        # a fillet is checked as two chords; the arc drawn bulges past them
-        bulge = int(math.ceil(c * ARC_BULGE)) if _rounded(c) else 0
-        return room.clear(lid, _bump(ax, ay, ux, uy, nx, ny, x0, p, a, c), w + 2 * bulge, code, clr,
-                          skip=tuple(track.members))
+        pts = _bump(ax, ay, ux, uy, nx, ny, x0, p, a, c)
+        skip = tuple(track.members)
+        # a fillet drawn as an arc lies between its two chords (pts) and the
+        # tangents at its ends and middle: clear of both, it is clear
+        return room.clear(lid, pts, w, code, clr, skip=skip) and (
+            not _rounded(c) or room.clear(lid, _tangents(pts, c), w, code, clr, skip=skip))
     k = 0
     while x0 + p + p / 4 <= length - margin:
         for side in (1, -1):
