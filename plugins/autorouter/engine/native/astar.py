@@ -7,6 +7,7 @@ plus a small turn penalty and the via cost. The heuristic is octile distance
 to the nearest target anchor, so it stays admissible for in-layer moves.
 """
 import heapq
+import math
 import os
 import time as _time
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -350,6 +351,34 @@ def _build_heuristic(
     return h_layer_fns, h_2d, goal_layers, can_via
 
 
+def _length_bound(grid: Grid, sources, goals, limit: float):
+    """in_reach(2-D cell): may a path of at most `limit` cells run through it?
+    Distances are to the boxes round the sources and round the goals, never
+    more than the real ones."""
+    w, plane = grid.w, grid.plane
+
+    def box(cells):
+        rows = [c % plane for c in cells]
+        xs, ys = [r % w for r in rows], [r // w for r in rows]
+        return min(xs), min(ys), max(xs), max(ys)
+
+    sx0, sy0, sx1, sy1 = box(sources)
+    gx0, gy0, gx1, gy1 = box(goals)
+    slant = math.sqrt(2) - 1
+    limit += 1e-6
+
+    def in_reach(rest: int) -> bool:
+        cy, cx = divmod(rest, w)
+        dx = sx0 - cx if cx < sx0 else cx - sx1 if cx > sx1 else 0
+        dy = sy0 - cy if cy < sy0 else cy - sy1 if cy > sy1 else 0
+        total = dx + slant * dy if dx > dy else dy + slant * dx
+        dx = gx0 - cx if cx < gx0 else cx - gx1 if cx > gx1 else 0
+        dy = gy0 - cy if cy < gy0 else cy - gy1 if cy > gy1 else 0
+        return total + (dx + slant * dy if dx > dy else dy + slant * dx) <= limit
+
+    return in_reach
+
+
 def _route(grid: Grid, owners, via_block: bytearray, net: int,
           sources: Iterable[int], goals: Set[int], anchors: Sequence[Tuple[int, int]],
           horizontal: Sequence[bool], via_cost: int, allow_vias: bool, via_reach: int,
@@ -360,7 +389,7 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
           via_guard=None, lane_guard=None,
           history=None, via_lead: int = 0, lead_from=None, layer_extra=None,
           via_goals_only: bool = False, goal_bounds=None, site_guard=None, via_owners=None,
-          relief=None, relief_share: int = 4) -> Optional[List[int]]:
+          relief=None, relief_share: int = 4, max_length: float = 0.0) -> Optional[List[int]]:
     """The cell path (grid indices, source to goal) or None.
 
     With `routed` (cell -> path id of routed copper, 0 for none) and
@@ -385,6 +414,11 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
     rounding; soft searches retain the track-map checks for rip-up ownership.
     `site_guard` (cell -> net whose pin via site it is) keeps other nets off
     those cells, even in a rip-up search.
+    `max_length` (cells, a diagonal step counting sqrt(2); 0: none) is the
+    longest path the caller would accept: a cell whose straight distances to
+    the sources and to the goals already add up to more is not expanded, as
+    no acceptable path runs through one. (The path returned may still be a
+    little longer: the caller checks.)
     """
     TOTALS["searches"] += 1
     if not goals:
@@ -409,6 +443,8 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
         routable, layer_extra, relief=relief, relief_share=relief_share,
         via_goals_only=via_goals_only, goal_bounds=goal_bounds,
     )
+
+    in_reach = _length_bound(grid, sources, goals, max_length) if max_length > 0 else None
 
     necked = neck_owners is not None and bool(neck_region)
     simple_hard = not soft and not necked and site_guard is None
@@ -651,6 +687,8 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
                 TOTALS["seconds"] += _time.time() - _t0
                 return path
             closed_add(idx)
+            if in_reach is not None and not in_reach(idx % plane):
+                continue
             expansions += 1
             if expansions == PROBE_AT:
                 # a long search: is the goal end walled in? Then no amount of
