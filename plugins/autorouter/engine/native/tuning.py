@@ -20,6 +20,7 @@ CHAMFER_LOSS = 8 - 4 * math.sqrt(2)          # per bump: 2A - CHAMFER_LOSS * c i
 FILLET_LOSS = 8 - 2 * math.pi                # the same with each corner an arc of radius c
 MIN_FILLET = 20_000                          # smaller corners stay chamfered (an arc would be degenerate)
 ROUNDED = True                               # module default; tune(rounded=...) sets it per run
+_REMOVED: list = []                           # detached items when callers omit removed_sink
 
 
 @dataclass
@@ -238,9 +239,9 @@ class _Room:
             got = self._rule_items[key] = self.rules.normalise(got)
         return got
 
-    def _rule_clearance(self, code: int, item, net: int) -> int:
+    def _rule_clearance(self, code: int, item, net: int, lid: Optional[int] = None) -> int:
         """The custom-rule clearance between a track of net `code` and the
-        board item (strictest over the layers; 0 without rules)."""
+        board item on layer `lid` (None: strictest over the layers; 0 without rules)."""
         if self.rules is None:
             return 0
         try:
@@ -251,7 +252,13 @@ class _Room:
                 kind = "Pad"
                 fp = item.GetParentFootprint()
                 ref = str(fp.GetReference()) if fp is not None else ""
-            return int(self.rules.between(self._rule_item(code), self._rule_item(net, ref, kind)))
+            layer_name = None
+            if lid is not None:
+                try:
+                    layer_name = str(pcbnew.BOARD.GetStandardLayerName(lid))
+                except Exception:
+                    layer_name = str(self.board.GetLayerName(lid))
+            return int(self.rules.between(self._rule_item(code), self._rule_item(net, ref, kind), layer_name))
         except Exception:
             return 0
 
@@ -299,7 +306,7 @@ class _Room:
                     need = max(clr, int(item.GetOwnClearance(lid)))
                 except Exception:
                     pass
-                need = max(need, self._rule_clearance(code, item, net))
+                need = max(need, self._rule_clearance(code, item, net, lid))
             for s in segs:
                 try:
                     if shape.Collide(s, need):
@@ -947,10 +954,10 @@ def tune(board, groups: List[dict], status: Optional[Callable[[str], None]] = No
                                         "rounded": rounded})
             report.added += new
             report.removed += len(removed)
-            if removed_sink is not None:
-                for item in removed:
-                    item.thisown = 0
-                    removed_sink.append(item)
+            sink = removed_sink if removed_sink is not None else _REMOVED
+            for item in removed:
+                item.thisown = 0
+                sink.append(item)
         after = track_lengths(board, set(codes))
         vals_b = [before[c] for c in routed]
         vals_a = [after.get(c, 0) for c in routed]

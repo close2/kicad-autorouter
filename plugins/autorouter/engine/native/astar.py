@@ -363,6 +363,10 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
     closed: Set[int] = set()
     expansions = 0
 
+    if cancelled is not None and cancelled():
+        LAST["outcome"] = getattr(cancelled, "reason", "interrupted")
+        return None
+
     while heap:
         f, gc, idx, move = heapq.heappop(heap)
         if idx in closed:
@@ -401,7 +405,7 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
             TOTALS["expansions"] += expansions
             TOTALS["seconds"] += _time.time() - _t0
             return None
-        if cancelled is not None and expansions % 20000 == 0 and cancelled():
+        if cancelled is not None and expansions % 4000 == 0 and cancelled():
             LAST["outcome"] = getattr(cancelled, "reason", "interrupted")
             return None
 
