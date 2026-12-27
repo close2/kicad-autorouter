@@ -79,9 +79,11 @@ If source and goal both lie on Layer 0 (`horizontal[0]=True`) separated by $\Del
 
 ### 2.3 Edge Cases Handled
 
-- **Mixed-layer goals at different `(x, y)`**: When `goal_bounds is None` and `anchors` is empty (or contains all goal `(x, y)` coordinates across $\ge 2$ goal layers with $\le 64$ goals), per-layer anchor sets $T_L$ are extracted separately so staying on layer $L$ measures distance to layer-$L$ goals only. Buckets larger than 16 points collapse to their exact 2D bounding box for $O(1)$ evaluation.
-- **Proxy anchors (`_fanout_search` / `test_fanout_bounds.py`)**: When callers pass non-empty `anchors` that do not cover the goal set (e.g. `[(source_x, source_y)]`), those anchors are preserved unchanged so existing fanout semantics hold.
-- **`near_end` / `via_lead` geometric separation**: `near_end` uses a separate pure 2D octile distance `h_2d(cx, cy)` so adding `via_step` or `AGAINST_STRAIGHT` never tricks `via_lead` into allowing a via too close to a cross-layer goal pad.
+- **Goal-derived targets with `4 x 4` spatial sub-boxes (strict admissibility for Steiner/multi-cell goals)**: When `goal_bounds is None`, per-layer anchor sets $T_L$ and the global target $T_{\text{all}}$ are built unconditionally from `goals` (with no `len(goals) <= 64` cutoff), guaranteeing $h(g) = 0$ and strict admissibility even when callers hold multi-layer Steiner track/via cells or multi-cell pads whose `anchors` list is a strict pad-centre subset. Buckets larger than 16 points are partitioned into a `4 x 4` grid of tight bounding sub-boxes (at most 16 boxes) for $O(1)$ evaluation while keeping $h$ strictly admissible and consistent.
+- **Disjoint source-side proxy anchors (`_fanout_search` / `test_fanout_bounds.py`)**: Only when `raw_anchors` is non-empty, disjoint from `goals`, and either `via_goals_only` is set or `raw_anchors` is a subset of `sources`' `(x, y)` coordinates are those proxy anchors preserved verbatim.
+- **`near_end` / `via_lead` geometric separation**: `near_end` derives its separate pure 2D octile distance `h_2d(cx, cy)` from `global_target` so adding `via_step` or `AGAINST_STRAIGHT` never tricks `via_lead` into allowing a via too close to a cross-layer goal pad.
+- **Symmetric neck-entry width transition (`Router._commit`)**: Entering `neck_region` from full-width copper terminates the full-width segment strictly outside `neck_region` and starts the `conn.neck` segment across the boundary step, matching exit transitions and ensuring full-width segment caps never violate clearance against copper that only `neck_owners` cleared. `_blockers` and `_remember_conflict` use the matching per-cell `neck_routed`/`routed` lookup.
+- **Explicit coupled-pair `min_via_spacing` (`_try_pair_once`)**: Passes `min_via_spacing = max(ceil(PAIR_VIA_STRETCH_NM + 2 * flare), drill_spacing)` on coupled-pair layer-change searches so `astar.route` enforces the flare/stretch constraint directly instead of depending on an inadmissible subset anchor or `set` iteration order.
 - **High-`g` plateau tie-breaking `(f, -g, idx, move)`**: Because the tight anisotropic heuristic creates large equal-`f` plateaus (and ties an against-preferred step `g = 15` hugging a QFP pin row against a 45° diagonal escape `g = 18`), breaking ties by largest `g` expands straight to the goal and avoids unnecessary pin-row hugging. On `tests/test_fanout_bounds.py`, expansions dropped from `5001 -> 681 (+g) -> 341 (-g)` (the exact shortest-path length).
 
 Exhaustive edge-consistency and randomized Dijkstra-oracle equivalence tests live in `tests/test_astar_3d_heuristic.py`.
@@ -98,9 +100,9 @@ Measured with `scripts/improve_bench.py --work-rate 85000 --no-images`, `scripts
 | 1. Exp 1 (3D + aniso, `+g`) | 4 | 1 (`GND`) | 0 | 0 | 71.1 | 0 | 25,583 (-43.4%) | 0.3 | pass |
 | 2. Exp 1 + Exp 2 (inner-loop opt) | 4 | 1 (`GND`) | 0 | 0 | 71.1 | 0 | 25,583 (-43.4%) | 0.2 | pass |
 | 3. Exp 1 + Exp 2 + 3a (neck consistency) | 4 | 1 (`GND`) | 0 | 0 | 71.1 | 0 | 25,583 (-43.4%) | 0.7* | pass |
-| **Final (Exp 1 + 2 + high-`g` + 3a + 3d + 3c-rollback)** | **4** | **1 (`GND`)** | **0** | **0** | **71.6** | **0** | **5,172 (-88.6%)** | **0.3** | **pass** |
+| **Final (Exp 1 + 2 + high-`g` + 3a + 3d + 3c-rollback + strict goal targets)** | **4** | **1 (`GND`)** | **0** | **0** | **71.1** | **0** | **25,305 (-44.1%)** | **0.4** | **pass** |
 
-*\*Wall-clock variance on short sub-second runs reflects background CPU scheduling; deterministic expansion counts are exact under `KICAD_AUTOROUTER_WORK_RATE=85000`.*
+*\*Wall-clock variance on short sub-second runs reflects background CPU scheduling; deterministic expansion counts are exact under `KICAD_AUTOROUTER_WORK_RATE=85000`. Earlier revision `0c1a9999` recorded 5,172 expansions on `obd2-adapter.kicad_pcb` when pad-only `b_anchors` overrode multi-cell `goals` (see audit fix); deriving targets strictly from `goals` preserves admissibility and restores the shorter 71.1 mm path at 25,305 expansions (-44.1% vs baseline).*
 
 Conventions check on final output: `passives: 1, exits: end 1 (50%), side 1 (50%); foreign track under: 0`, `acute_corners: 0`, `off_45: 0`, `doubled_back: 0`, `dangling: 0`.
 
@@ -113,7 +115,7 @@ Conventions check on final output: `passives: 1, exits: end 1 (50%), side 1 (50%
 | 0. Baseline (`be2b9ec`) | 46/48 | 137,724 | 2,645,047 | — | 16.28 | 162,439 |
 | 1. Exp 1 (3D + aniso, `+g`) | 46/48 | 137,729 | 1,357,223 | -48.7% | 8.95 | 151,580 |
 | 2. Exp 1 + Exp 2 (inner-loop opt) | 46/48 | 137,729 | 1,357,223 | -48.7% | 7.60 | **178,575** (+17.8% vs Exp 1) |
-| **Final (+ high-`g` `-g` tie-break)** | **46/48** | **137,705** | **1,341,328** | **-49.3%** | **7.87*** | 170,504* |
+| **Final (+ high-`g` `-g` tie-break)** | **46/48** | **137,705** | **1,341,328** | **-49.3%** | **6.91*** | **194,092*** |
 
 *\*`Exp 2` achieved 178,575 exp/s on quiet CPU; the final run showed slightly higher host variance while executing 15,895 fewer expansions and lowering total path cost by 19 vs baseline (due to `turn_cost=2` being non-Markovian on `(idx)` without move state in `closed`).*
 

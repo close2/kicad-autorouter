@@ -575,6 +575,91 @@ class Astar3DHeuristicTests(unittest.TestCase):
                             v = grid.index(other, cx, cy)
                             self.assertLessEqual(hv[u], via_step + hv[v], (u, v, hv[u], via_step, hv[v]))
 
+    def test_steiner_multilayer_goals_with_pad_subset_anchors_matches_dijkstra(self):
+        # Exact audit counterexample: component pads on L0 joined by a routed
+        # track on L1, with strict pad-only anchors passed in.
+        grid = Grid(0, 0, PITCH, 110, 24, 2)
+        owners = grid.new_owner_map()
+        horizontal = [True, False]
+        goals = {grid.index(0, 10, 10), grid.index(0, 100, 10)}
+        goals.update(grid.index(1, x, 10) for x in range(10, 101))
+        anchors = [(10, 10), (100, 10)]
+        src = grid.index(0, 42, 12)
+        path = astar.route(
+            grid, owners, bytearray(grid.plane), 1, {src}, goals, anchors,
+            horizontal, via_cost=5, allow_vias=True, via_reach=0,
+            max_expansions=50_000, turn_cost=0,
+        )
+        self.assertIsNotNone(path)
+        self.assertEqual(
+            _path_cost(grid, path, horizontal, via_cost=5, turn_cost=0), 70
+        )
+
+        # 50 randomized multi-layer Steiner track + pad queries (len(goals) > 64)
+        # with pad-only and offset escape-stub anchors vs exact Dijkstra.
+        rng = random.Random(20261227)
+        for trial in range(50):
+            gw = rng.randint(40, 64)
+            gh = rng.randint(24, 36)
+            nl = rng.randint(2, 3)
+            g2 = Grid(0, 0, PITCH, gw, gh, nl)
+            own = g2.new_owner_map()
+            horiz = [bool(rng.randint(0, 1)) for _ in range(nl)]
+            via_cost = rng.choice([5, 10, 25])
+            le = [rng.choice([0, 4, 12]) for _ in range(nl)]
+            gl_t = rng.randrange(nl)
+            y0 = rng.randint(4, gh - 5)
+            x_start = rng.randint(2, 8)
+            x_end = rng.randint(gw - 9, gw - 3)
+            pad_l = (gl_t + 1) % nl
+            g_set = {
+                g2.index(pad_l, x_start, y0),
+                g2.index(pad_l, x_end, y0),
+            }
+            for x in range(x_start, x_end + 1):
+                g_set.add(g2.index(gl_t, x, y0))
+            if rng.randint(0, 1):
+                for y in range(max(2, y0 - 6), min(gh - 2, y0 + 7)):
+                    g_set.add(g2.index(gl_t, (x_start + x_end) // 2, y))
+            # Pad-only subset, or offset escape-stub anchors 4 cells away.
+            if trial % 2 == 0:
+                trial_anchors = [(x_start, y0), (x_end, y0)]
+            else:
+                trial_anchors = [(max(0, x_start - 4), y0), (min(gw - 1, x_end + 4), y0)]
+            for _ in range(rng.randint(10, 30)):
+                ol = rng.randrange(nl)
+                ox, oy = rng.randint(0, gw - 1), rng.randint(0, gh - 1)
+                idx = g2.index(ol, ox, oy)
+                if idx not in g_set:
+                    own[idx] = BLOCKED
+            sl = rng.randrange(nl)
+            for _ in range(20):
+                sx, sy = rng.randint(0, gw - 1), rng.randint(0, gh - 1)
+                s_idx = g2.index(sl, sx, sy)
+                if s_idx not in g_set and own[s_idx] == 0:
+                    break
+            else:
+                continue
+            oracle = _dijkstra_oracle(
+                g2, own, bytearray(g2.plane), 1, {s_idx}, g_set, horiz,
+                via_cost=via_cost, allow_vias=True, via_reach=0, turn_cost=0,
+                layer_extra=le,
+            )
+            got_path = astar.route(
+                g2, own, bytearray(g2.plane), 1, {s_idx}, g_set, trial_anchors,
+                horiz, via_cost=via_cost, allow_vias=True, via_reach=0,
+                max_expansions=100_000, turn_cost=0, layer_extra=le,
+            )
+            if oracle is None:
+                self.assertIsNone(got_path, f"steiner trial {trial}")
+            else:
+                self.assertIsNotNone(got_path, f"steiner trial {trial}")
+                got_cost = _path_cost(
+                    g2, got_path, horiz, via_cost=via_cost, turn_cost=0,
+                    layer_extra=le,
+                )
+                self.assertEqual(got_cost, oracle, f"steiner trial {trial}")
+
 
 if __name__ == "__main__":
     unittest.main()

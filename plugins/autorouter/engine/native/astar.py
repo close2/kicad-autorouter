@@ -234,19 +234,41 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
     dy_glob = d_glob - y_glob
 
     def _pack_target(pts: Set[Tuple[int, int]]):
+        if len(pts) == 1:
+            return ("pt", next(iter(pts)))
         if len(pts) <= 16:
-            return (False, tuple(pts))
+            return ("pts", tuple(pts))
         xs = [p[0] for p in pts]
         ys = [p[1] for p in pts]
-        return (True, (min(xs), min(ys), max(xs), max(ys)))
+        min_x, max_x = min(xs), max(xs)
+        min_y, max_y = min(ys), max(ys)
+        step_x = max(1, (max_x - min_x + 4) // 4)
+        step_y = max(1, (max_y - min_y + 4) // 4)
+        buckets: Dict[Tuple[int, int], List[int]] = {}
+        for px, py in pts:
+            key = ((px - min_x) // step_x, (py - min_y) // step_y)
+            box = buckets.get(key)
+            if box is None:
+                buckets[key] = [px, py, px, py]
+            else:
+                if px < box[0]:
+                    box[0] = px
+                elif px > box[2]:
+                    box[2] = px
+                if py < box[1]:
+                    box[1] = py
+                elif py > box[3]:
+                    box[3] = py
+        if len(buckets) == 1:
+            return ("box", (min_x, min_y, max_x, max_y))
+        return ("boxes", tuple((b[0], b[1], b[2], b[3]) for b in buckets.values()))
 
     h_is_bounds = goal_bounds is not None
-    per_layer_targets: Optional[List[Optional[Tuple[bool, tuple]]]] = None
-    global_target: Tuple[bool, tuple]
+    per_layer_targets: Optional[List[Optional[Tuple[str, tuple]]]] = None
+    global_target: Tuple[str, tuple]
     if h_is_bounds:
-        global_target = (True, tuple(goal_bounds))
-        anchors_2d: List[Tuple[int, int]] = []
-    elif not raw_anchors:
+        global_target = ("box", tuple(goal_bounds))
+    else:
         g_by_layer: List[Set[Tuple[int, int]]] = [set() for _ in range(nlayers)]
         all_g: Set[Tuple[int, int]] = set()
         for g_idx in goals:
@@ -255,36 +277,20 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
             pt = (gx, gy)
             g_by_layer[gl].add(pt)
             all_g.add(pt)
-        per_layer_targets = [
-            _pack_target(g_by_layer[l_idx]) if g_by_layer[l_idx] else None
-            for l_idx in range(nlayers)
-        ]
-        global_target = _pack_target(all_g)
-        anchors_2d = list(all_g) if len(all_g) <= 16 else [
-            (global_target[1][0], global_target[1][1]),
-            (global_target[1][2], global_target[1][3]),
-        ]
-    else:
-        anchors_2d = raw_anchors
-        if num_goal_layers >= 2 and len(goals) <= 64:
-            g_by_layer = [set() for _ in range(nlayers)]
-            all_g = set()
-            for g_idx in goals:
-                gl, grest = divmod(g_idx, plane)
-                gy, gx = divmod(grest, w)
-                pt = (gx, gy)
-                g_by_layer[gl].add(pt)
-                all_g.add(pt)
-            if all_g.issubset(set(raw_anchors)):
-                per_layer_targets = [
-                    _pack_target(g_by_layer[l_idx]) if g_by_layer[l_idx] else None
-                    for l_idx in range(nlayers)
-                ]
-                global_target = _pack_target(all_g)
-            else:
-                global_target = (False, tuple(raw_anchors))
+        source_xy = {(s % plane % w, (s % plane) // w) for s in sources}
+        is_source_proxy = bool(
+            raw_anchors
+            and all_g.isdisjoint(raw_anchors)
+            and (via_goals_only or set(raw_anchors).issubset(source_xy))
+        )
+        if is_source_proxy:
+            global_target = ("pt", raw_anchors[0]) if len(raw_anchors) == 1 else ("pts", tuple(raw_anchors))
         else:
-            global_target = (False, tuple(raw_anchors))
+            per_layer_targets = [
+                _pack_target(g_by_layer[l_idx]) if g_by_layer[l_idx] else None
+                for l_idx in range(nlayers)
+            ]
+            global_target = _pack_target(all_g)
 
     # Minimum via penalty added when leaving a layer (or taking a 2-via
     # orthogonal-layer detour from a single goal layer).
@@ -292,9 +298,9 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
                        else (eff_via if num_goal_layers > 1 else 2 * eff_via))
     use_via_cap = not (not can_via or (via_goals_only and num_goal_layers == 1))
 
-    def _make_dist(target: Tuple[bool, tuple], xc: int, yc: int, dxc: int, dyc: int):
-        is_box, data = target
-        if is_box:
+    def _make_dist(target: Tuple[str, tuple], xc: int, yc: int, dxc: int, dyc: int):
+        kind, data = target
+        if kind == "box":
             x0, y0, x1, y1 = data
 
             def _box_d(cx: int, cy: int) -> int:
@@ -303,8 +309,23 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
                 return (xc * dx + dxc * dy) if dx >= dy else (yc * dy + dyc * dx)
 
             return _box_d
-        if len(data) == 1:
-            ax, ay = data[0]
+        if kind == "boxes":
+
+            def _boxes_d(cx: int, cy: int) -> int:
+                best = -1
+                for x0, y0, x1, y1 in data:
+                    dx = x0 - cx if cx < x0 else (cx - x1 if cx > x1 else 0)
+                    dy = y0 - cy if cy < y0 else (cy - y1 if cy > y1 else 0)
+                    d = (xc * dx + dxc * dy) if dx >= dy else (yc * dy + dyc * dx)
+                    if d == 0:
+                        return 0
+                    if best < 0 or d < best:
+                        best = d
+                return best if best >= 0 else 0
+
+            return _boxes_d
+        if kind == "pt":
+            ax, ay = data
 
             def _single_d(cx: int, cy: int) -> int:
                 dx = ax - cx if ax >= cx else cx - ax
@@ -347,32 +368,7 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
                     return dl if dl <= v_cap else v_cap
                 h_layer_fns.append(_h_goal)
 
-    if h_is_bounds:
-        bx0, by0, bx1, by1 = goal_bounds
-
-        def h_2d(cx: int, cy: int) -> int:
-            dx = bx0 - cx if cx < bx0 else (cx - bx1 if cx > bx1 else 0)
-            dy = by0 - cy if cy < by0 else (cy - by1 if cy > by1 else 0)
-            return STRAIGHT * (dx if dx > dy else dy) + (DIAGONAL - STRAIGHT) * (dy if dx > dy else dx)
-    elif len(anchors_2d) == 1:
-        a2x, a2y = anchors_2d[0]
-
-        def h_2d(cx: int, cy: int) -> int:
-            dx = a2x - cx if a2x >= cx else cx - a2x
-            dy = a2y - cy if a2y >= cy else cy - a2y
-            return STRAIGHT * (dx if dx > dy else dy) + (DIAGONAL - STRAIGHT) * (dy if dx > dy else dx)
-    else:
-        anchors_2d_t = tuple(anchors_2d)
-
-        def h_2d(cx: int, cy: int) -> int:
-            best = -1
-            for ax, ay in anchors_2d_t:
-                dx = ax - cx if ax >= cx else cx - ax
-                dy = ay - cy if ay >= cy else cy - ay
-                d = STRAIGHT * (dx if dx > dy else dy) + (DIAGONAL - STRAIGHT) * (dy if dx > dy else dx)
-                if best < 0 or d < best:
-                    best = d
-            return best if best >= 0 else 0
+    h_2d = _make_dist(global_target, STRAIGHT, STRAIGHT, DIAGONAL - STRAIGHT, DIAGONAL - STRAIGHT)
 
     necked = neck_owners is not None and bool(neck_region)
     simple_hard = not soft and not necked and site_guard is None
@@ -595,6 +591,9 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
     LAST["capped"] = False
 
     try:
+        if cancelled is not None and cancelled():
+            LAST["outcome"] = getattr(cancelled, "reason", "interrupted")
+            return None
         while heap:
             f, neg_gc, idx, move = heappop(heap)
             gc = -neg_gc
@@ -632,7 +631,7 @@ def _route(grid: Grid, owners, via_block: bytearray, net: int,
                 TOTALS["expansions"] += expansions
                 TOTALS["seconds"] += _time.time() - _t0
                 return None
-            if cancelled is not None and expansions % 20000 == 0:
+            if cancelled is not None and expansions % 4000 == 0:
                 LAST["expansions"] = expansions
                 if cancelled():
                     LAST["outcome"] = getattr(cancelled, "reason", "interrupted")

@@ -267,6 +267,92 @@ class NegotiatedRipupTests(unittest.TestCase):
         self.assertEqual((path[0], path[-1]), (src, dst))
         self.assertEqual(astar.LAST["expansions"], 341)
 
+    def test_neck_entry_boundary_respects_protected_pair_clearance(self):
+        """Entering neck_region from outside must switch to neck width before
+        entering the cell where only neck_owners was checked, so full-width
+        segment caps never violate clearance against protected copper."""
+        grid = Grid(0, 0, PITCH, 70, 32, 1)
+        rules = NetRules(width=300_000, clearance=150_000, via_diameter=500_000, via_drill=250_000)
+        neck_w = 100_000
+        neck_key = (neck_w, rules.clearance)
+        own_main = grid.new_owner_map()
+        own_neck = grid.new_owner_map()
+        opts = NativeOptions(
+            pitch_mm=0.1,
+            allow_vias=False,
+            direct_links=False,
+            rip_up=True,
+            rip_rounds=4,
+            rip_limit=3,
+            retry_failed=False,
+            flat_first=False,
+            neck_length_mm=1.5,
+            protect_groups=True,
+            max_expansions=50_000,
+        )
+        p = RoutingProblem(
+            grid,
+            [LayerInfo(0, 0, "F.Cu", True, True, 0)],
+            {rules.key: own_main, neck_key: own_neck},
+            bytearray(grid.plane),
+            {},
+            [],
+            opts,
+        )
+        # Protected pair track at y=11 (x=37..45): full-width clearance overlaps
+        # neck-entry cell (35, 15) while neck clearance leaves it free.
+        n_pair = NetInfo(1, "PAIR_P", rules, group="pairs", rank=0)
+        n_pair.clusters = [
+            Cluster(cells={grid.index(0, 37, 11)}, anchors=[(37, 11)]),
+            Cluster(cells={grid.index(0, 45, 11)}, anchors=[(45, 11)]),
+        ]
+        grid.mark(own_main, [grid.index(0, 37, 11), grid.index(0, 45, 11)], 1)
+        grid.mark(own_neck, [grid.index(0, 37, 11), grid.index(0, 45, 11)], 1)
+        p.nets[1] = n_pair
+
+        n_sig = NetInfo(2, "SIG_N", rules, group="signal", rank=2)
+        c_src, c_dst = grid.index(0, 10, 15), grid.index(0, 50, 15)
+        n_sig.clusters = [
+            Cluster(cells={c_src}, anchors=[(10, 15)], tight=True),
+            Cluster(cells={c_dst}, anchors=[(50, 15)], tight=True),
+        ]
+        n_sig.endpoints[c_src] = (grid.nm_x(10), grid.nm_y(15), grid.nm_x(10), grid.nm_y(15), neck_w)
+        n_sig.endpoints[c_dst] = (grid.nm_x(50), grid.nm_y(15), grid.nm_x(50), grid.nm_y(15), neck_w)
+        grid.mark(own_main, [c_src, c_dst], 2)
+        grid.mark(own_neck, [c_src, c_dst], 2)
+        p.nets[2] = n_sig
+
+        # Wall off the bottom detour around x=35 so the path enters the destination
+        # neck region right through (34, 15) -> (35, 15).
+        for y in range(16, 32):
+            grid.mark(own_main, [grid.index(0, 35, y)], BLOCKED)
+            grid.mark(own_neck, [grid.index(0, 35, y)], BLOCKED)
+
+        ca = Connection(1, 0, 1, 8, priority=0, width=rules.width, rank=0)
+        cb = Connection(2, 0, 1, 40, priority=0, width=rules.width, neck=neck_w, rank=2)
+        p.connections = [cb]
+        rt = router.Router(p)
+        pa = rt._commit(ca, [grid.index(0, x, 11) for x in range(37, 46)], None)
+        entry_cell = grid.index(0, 35, 15)
+        self.assertEqual(own_main[entry_cell], 1)
+        self.assertEqual(own_neck[entry_cell], 0)
+        self.assertIn(entry_cell, rt._neck_region(cb))
+        res = rt.run()
+        self.assertIn(pa.pid, rt.paths)
+        sig_paths = [rp for rp in res.paths if rp.net == 2]
+        self.assertTrue(sig_paths)
+        for rp in sig_paths:
+            for seg in rp.segments:
+                seg_w = seg[5] if len(seg) > 5 else rp.width
+                for pseg in pa.path.segments:
+                    pseg_w = pseg[5] if len(pseg) > 5 else pa.path.width
+                    gap = router._segment_distance(seg[1:5], pseg[1:5]) - (seg_w + pseg_w) / 2
+                    self.assertGreaterEqual(
+                        gap,
+                        rules.clearance,
+                        f"gap {gap:.1f} nm < {rules.clearance} nm between {seg} and {pseg}",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
