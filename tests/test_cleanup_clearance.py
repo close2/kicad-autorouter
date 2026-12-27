@@ -107,4 +107,15 @@ run = track(board, a, 0, 0, 10, 0)
 track(board, b, 0, (WIDTH + CLEARANCE) / MM, 10, (WIDTH + CLEARANCE) / MM)
 slots = tuning._slots(tuning._Room(board), tuning._Run([run], (0, 0), (10 * MM, 0)), pitch, 200_000, 1_000_000, CLEARANCE, 0)
 assert slots and len({slot.side for slot in slots}) == 1, "a run beside its partner takes meanders on the free side"
+# at 45 degrees rounding to whole nanometres costs no slot either
+counts = []
+for gap in (CLEARANCE, 2 * CLEARANCE):
+    board, (a, b) = new_board()
+    n, off = 12 / math.sqrt(2), (WIDTH + gap) / math.sqrt(2) / MM
+    run = track(board, a, 0, 0, n, n)
+    track(board, b, off, -off, n + off, n - off)
+    end = run.GetEnd()
+    slots = tuning._slots(tuning._Room(board), tuning._Run([run], (0, 0), (end.x, end.y)), pitch, 200_000, 1_000_000, CLEARANCE, 0)
+    counts.append(len([slot for slot in slots if slot.side == 1]))
+assert counts[0] == counts[1] > 0, f"slots beside a partner at the clearance, and further off: {counts}"
 print("test_cleanup_clearance: snapped joins and meander arcs keep their clearance")

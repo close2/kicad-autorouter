@@ -582,9 +582,10 @@ def _slots(room: _Room, track, p: float, amin: float, amax_cap: float, clr: int,
         pts = _bump(ax, ay, ux, uy, nx, ny, x0, p, a, c)
         skip = tuple(track.members)
         # a fillet drawn as an arc lies between its two chords (pts) and the
-        # tangents at its ends and middle: clear of both, it is clear
+        # tangents at its ends and middle: clear of both, it is clear (their
+        # points are rounded: 2 nm)
         return room.clear(lid, pts, w, code, clr, skip=skip) and (
-            not _rounded(c) or room.clear(lid, _tangents(pts, c), w, code, clr, skip=skip))
+            not _rounded(c) or room.clear(lid, _tangents(pts, c), w, code, clr, skip=skip, slack=2))
     k = 0
     while x0 + p + p / 4 <= length - margin:
         for side in (1, -1):
