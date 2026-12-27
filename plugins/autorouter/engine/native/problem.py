@@ -95,37 +95,41 @@ class ExistingPath:
     items: list                      # the pcbnew items, for removal on rip-up
     pad_exits: List[List[int]] = field(default_factory=list)   # per pad it touches: the pad's exit cells
     fixed_contacts: Set[Tuple[int, int, int]] = field(default_factory=set)  # layer, x/y nm: endpoints of fixed copper it meets
-    on_plane: bool = True            # a plane net's piece: one of its vias lands where the net's pour can lie
-    meets: Set[int] = field(default_factory=set)   # ...and the PlaneLinks groups its copper touches
+    on_plane: bool = True            # a plane net's piece: its own copper meets the plane (PlaneMain)
+    meets: Set[int] = field(default_factory=set)   # ...and the PlaneMain groups it touches
 
 
 @dataclass
-class PlaneLinks:
-    """What joins the pads of one plane net besides the tracks and vias a
-    rip-up may take: the pieces its pours can fill (by outline, less what
-    other nets' pours and keepouts take; not what signals will cut), and
-    copper that stays. Things so joined share a group number."""
-    pads: Set[int]                                   # the groups that hold a pad
-    at_exit: Dict[int, int]                          # pad exit cell -> the pad's group
-    pours: List[tuple]                               # (layer, box, outline, holes, group) of each pour piece
+class PlaneMain:
+    """What joins the pads of one plane net besides the copper a rip-up may
+    take: the pieces of its filled pours and copper that stays, from a refill
+    round the job's copper at the start of the pass. Things so joined share a
+    group number."""
+    pieces: List[tuple]                              # (layer, box, outline, holes, group, is it the plane?) of each fill
     drilled: Dict[int, int] = field(default_factory=dict)
-    # ^ exit cell -> primary exit cell, of the through-hole pads that stand in a pour: no rip-up takes those off
+    # ^ exit cell -> primary exit cell, of the through-hole pads that stand in the plane: no rip-up takes those off
+    pads: Set[int] = field(default_factory=set)      # the groups that hold a pad
+    at_exit: Dict[int, int] = field(default_factory=dict)          # pad exit cell -> the pad's group
+
+    def _under(self, x: int, y: int, layer=None):
+        for at, box, outline, holes, group, plane in self.pieces:
+            if (layer is None or layer == at) and box[0] <= x <= box[2] and box[1] <= y <= box[3] \
+                    and _inside(outline, x, y) and not any(_inside(hole, x, y) for hole in holes):
+                yield group, plane
+
+    def holds(self, x: int, y: int) -> bool:
+        """Does a via here land on the plane?"""
+        return any(plane for _, plane in self._under(x, y))
 
     def meets(self, path: RoutedPath, cells) -> Set[int]:
-        """The groups a routed path joins: pads at its cells, pour pieces at
-        its vias (a barrel meets every layer) and track ends."""
+        """The groups a routed path joins: pads at its cells, fills at its
+        vias (a barrel meets every layer) and track ends."""
         out = {self.at_exit[c] for c in cells if c in self.at_exit}
-        points = [(None, x, y) for x, y in path.vias]
+        for x, y in path.vias:
+            out.update(group for group, _ in self._under(x, y))
         for seg in path.segments:
-            points += [(seg[0], seg[1], seg[2]), (seg[0], seg[3], seg[4])]
-        for layer, box, outline, holes, group in self.pours:
-            if group in out:
-                continue
-            for at, x, y in points:
-                if (at is None or at == layer) and box[0] <= x <= box[2] and box[1] <= y <= box[3] \
-                        and _inside(outline, x, y) and not any(_inside(hole, x, y) for hole in holes):
-                    out.add(group)
-                    break
+            for x, y in ((seg[1], seg[2]), (seg[3], seg[4])):
+                out.update(group for group, _ in self._under(x, y, seg[0]))
         return out
 
 
@@ -315,7 +319,7 @@ class RoutingProblem:
     # exit cells of fine-pitch plane pins whose part has an exposed pad of the
     # same net: they join that pad with a short track instead of a via
     fanout_tie_only: Set[int] = field(default_factory=set)
-    plane_links: Dict[int, PlaneLinks] = field(default_factory=dict)   # plane nets whose pad vias a rip-up may take
+    plane_main: Dict[int, PlaneMain] = field(default_factory=dict)   # plane nets whose pad vias a rip-up may take
     stitch: Dict[int, List[Tuple[int, int]]] = field(default_factory=dict)   # net -> candidate (cx, cy) via spots
     island_stitch: List[Tuple[int, List[Tuple[int, int]]]] = field(default_factory=list)
     board_vias: Dict[int, List[Tuple[int, int]]] = field(default_factory=dict)   # net -> via centres (nm) on the board already

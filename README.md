@@ -441,8 +441,9 @@ include this reach when fanout is enabled.
 
 A signal with no other way through may take out an early plane-pad fanout via,
 its stub or a tie between plane pads. Each pad that loses its way to the plane
-gets another via or tie in the same step; if one cannot, or other pads
-that hung on it are cut off, the rip-up is undone.
+gets another via or tie in the same step; if one cannot, or pads joined before
+are no longer joined, the rip-up is undone. A via that feeds an outer pour other
+pads hang on stays fixed.
 Set `preserve_plane_fanout=True` to keep all early fanout fixed through
 the signal passes; the reservation lasts for the job and does not change KiCad
 item lock flags. Existing editor-locked copper remains fixed in either mode.

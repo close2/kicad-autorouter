@@ -206,9 +206,15 @@ The pads of plane nets get their vias, and ties to each other, before any signal
 
 A signal with no other way may now rip such copper up. In the same attempt every plane pad that lost its way to the plane gets another via, or a tie to copper that reaches the plane. If one pad gets neither, the attempt is undone.
 
-What counts as reaching the plane: a via where the net's own pour can lie (not one inside another net's area), or copper joined to such a via without passing through a pad that is still waiting. A pin tied to an exposed pad is therefore no way out for that pad. A pin beside its part's exposed pad only gets a tie, and an exposed pad's via is only replaced by a via; if one rip-up takes several of its vias it gets one back, so it can end with fewer. A through-hole pin that stands in the plane needs nothing new.
+At the start of each signal pass KiCad fills the pours once round the copper of the job so far, and the board's own fills are put back. From that fill the router knows:
 
-After that the attempt is checked as a whole: pads of the net that were joined before, by vias, tracks, pours or fixed copper, must still be joined, or it is undone. This covers a pad that hangs on another pad's via through an outer pour, and a new via on a patch of pour that nothing joins to the plane. Pours count as far as their outline lets them fill, less other nets' pours and keepouts. A signal that later cuts an outer pour is not foreseen here; that is left to the pour pass at the end, as with fixed vias.
+- **The plane:** the largest filled piece of the net, on an inner plane layer if there is one. With no inner plane, every pour joined to that piece counts. A replacement via must land there, and a tie must lead there without passing through a pad that is still waiting. A pin tied to an exposed pad is therefore no way out for that pad.
+- **Vias that must stay:** a pad with no way of its own may hang on an outer pour that another pad's via feeds. If that via touches no pad of the pour, nothing would feed the pour again, so it stays fixed.
+- **What is joined:** pads that never reached the plane (two ties on a small patch) need not reach it now, but pads joined before an attempt must still be joined after it, or it is undone.
+
+A pin beside its part's exposed pad only gets a tie, and an exposed pad's via is only replaced by a via; if one rip-up takes several of its vias it gets one back, so it can end with fewer. A through-hole pin that stands in the plane needs nothing new.
+
+Limit: signals routed during the pass can still cut an outer pour, as they can when the vias are fixed. The pour pass at the end repairs that where there is room, and more routed signals can leave less room. On 200 dense random boards (GND with narrow and overlapping outer pours) this left one board with a GND group apart that the fixed vias did not; over all of them GND ended in 231 groups against 232.
 
 Same boards and settings as 3.4; section 3.5 is the baseline. Boards not listed keep the same opens and errors.
 
@@ -220,11 +226,13 @@ Same boards and settings as 3.4; section 3.5 is the baseline. Boards not listed 
 | kit-dev-coldfire | 40 | 41 | 41 |
 | All eleven | 131 | **119** | 107 |
 
-New errors stay at 203; length goes from 20650 to 20599 mm and vias from 1499 to 1475. kit-dev-coldfire gets worse by one connection; like StickHub, One-Air-Max and CM5_MINIMA_3 it runs out of time, where any change to the order of work moves the result by a few connections (two looser checks, which could leave a pad off its plane, gave 116 and 114 in all). Without any check twelve more connections are routed, but nothing then keeps a plane pad connected; the check stays because of #6.
+New errors stay at 203; length goes from 20650 to 20599 mm and vias from 1499 to 1477. kit-dev-coldfire gets worse by one connection; like StickHub, One-Air-Max and CM5_MINIMA_3 it runs out of time, where any change to the order of work moves the result by a few connections (looser checks, which could leave a pad off its plane, gave 114 to 119 in all). Without any check twelve more connections are routed, but nothing then keeps a plane pad connected; the check stays because of #6.
 
 Tried and not kept:
 
 - Placing the new vias only after the rip-up rounds, and checking after each attempt that all waiting pads could still get one. Four versions gave 116 to 142 opens. On StickHub 33 pads can wait at once, and checking them used up the time of the finer second pass.
+- Judging the pours by their outlines instead of a fill. It missed narrow necks, touching zones of one net, and pours that other copper had already cut.
+- Holding every via that touches a pour some pad hangs on, or counting only one side of a two-layer pour as the plane: 147 and 148 opens. Most attempts were undone, and their time was missing in the finer second pass.
 - Leaving out the early ties: 130 opens while the vias stay fixed, 110 when they move unchecked.
 
 ## 4. Reproduction Commands

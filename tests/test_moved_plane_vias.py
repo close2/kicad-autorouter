@@ -12,7 +12,7 @@ sys.path[:0] = [os.path.join(ROOT, "plugins"), os.path.join(ROOT, "tests")]
 import pcbnew  # noqa: E402
 
 from autorouter.engine.compat import zone_filler  # noqa: E402
-from autorouter.engine.native import pipeline  # noqa: E402
+from autorouter.engine.native import extract, pipeline  # noqa: E402
 from autorouter.engine.native.problem import NativeOptions  # noqa: E402
 from test_plane_foreign_pour import zone  # noqa: E402
 from test_shove_scope import add_pad, add_via, outline  # noqa: E402
@@ -140,14 +140,49 @@ def loose_patch():
     return board, "GND", dict(layer_keepouts=walls, routable_layers=[True, False, False, True])
 
 
-def hangs_on_the_pour():
-    """C2, over the +12V area, reaches the plane through an F.Cu pour and the
-    via of C1. The other spot serves C1 but is outside that pour."""
+LEG = ((19.3, 8), (20.7, 8), (20.7, 14.35), (19.3, 14.35))      # holds C1's via, not the other spot
+
+
+def hangs_on(*pours, cut=False):
+    """C2, over the +12V area, reaches the plane through F.Cu pours and the
+    via of C1. The other spot serves C1 but is outside those pours."""
     board, gnd, walls = two_spots((17, 18.4, 19.5, 20.5),
                                   ((20.55, 12, 40, 17), (18.7, 12, 19.45, 17), (0, 12, 19.45, 12.6)))
     part(board, "C2", (1, 31, 9, gnd))
-    zone(board, gnd, pcbnew.F_Cu, ((19.3, 8), (32, 8), (32, 10), (20.7, 10), (20.7, 14.35), (19.3, 14.35)), 0)
+    for priority, points in enumerate(pours):
+        pour = zone(board, gnd, pcbnew.F_Cu, points, priority)
+        pour.SetLocalClearance(250_000)
+        pour.SetMinThickness(200_000)
+    if cut:
+        user = pcbnew.NETINFO_ITEM(board, "USER")
+        board.Add(user)
+        track = pcbnew.PCB_TRACK(board)
+        track.SetStart(pcbnew.VECTOR2I(12_000_000, 6_000_000))
+        track.SetEnd(pcbnew.VECTOR2I(12_000_000, 11_500_000))
+        track.SetWidth(200_000)
+        track.SetLayer(pcbnew.F_Cu)
+        track.SetNet(user)
+        track.SetLocked(True)
+        board.Add(track)
     return board, "GND", dict(layer_keepouts=walls)
+
+
+def hangs_on_the_pour():
+    return hangs_on(((19.3, 8), (32, 8), (32, 10), (20.7, 10), (20.7, 14.35), (19.3, 14.35)))
+
+
+def hangs_on_a_narrow_neck():
+    return hangs_on(((19.3, 8.6), (32, 8.6), (32, 9.4), (20.7, 9.4), (20.7, 14.35), (19.3, 14.35)))
+
+
+def hangs_on_two_zones():
+    return hangs_on(LEG, ((19.3, 8), (32, 8), (32, 10), (19.3, 10)))
+
+
+def hangs_on_a_cut_pour():
+    """The pour also reaches J1's via, but a user's track cuts it on the way."""
+    return hangs_on(((4, 8), (32, 8), (32, 10), (20.7, 10), (20.7, 14.35), (19.3, 14.35), (19.3, 10), (6, 10),
+                     (6, 16), (4, 16)), cut=True)
 
 
 def free_to_move():
@@ -158,9 +193,61 @@ def free_to_move():
     return board, "GND", dict(layer_keepouts=walls)
 
 
+def fills(board):
+    return [(z.IsFilled(), z.NeedRefill(), lid, z.GetFilledPolysList(lid).Format())
+            for z in board.Zones() if not z.GetIsRuleArea()
+            for lid in z.GetLayerSet().CuStack() if z.HasFilledPolysForLayer(lid)]
+
+
+def check_fills_kept():
+    """The refill that decides which vias are held is not left on the board."""
+    ok = True
+    for filled in (True, False):
+        board, plane, _ = hangs_on_the_pour()
+        if filled:
+            fill(board)
+            add_via(board, board.FindNet("+12V"), 12, 9)      # the fill on the board is out of date now
+        gnd = board.FindNet(plane)
+        add_via(board, gnd, 20, 14.1)
+        job = [t for t in board.GetTracks() if t.GetPosition().x == 20_000_000]
+        before = fills(board)
+        layers = extract.copper_layers(board, NativeOptions())
+        extract.mark_plane_layers(board, layers)
+        found = extract.plane_holds(board, {gnd.GetNetCode(): job}, layers)[gnd.GetNetCode()]
+        ok &= fills(board) == before and len(found["held"]) == 1 and before[0][0] == filled
+    return ok
+
+
+def check_two_layer_plane():
+    """GND poured on both sides of a two-layer board, joined by a via: another
+    via reaches the plane also where only the smaller pour lies under it."""
+    board, (gnd, v12) = new_board("GND", "+12V")
+    board.SetCopperLayerCount(2)
+    part(board, "C1", (1, 10, 15, gnd))
+    part(board, "C2", (1, 30, 15, gnd))
+    zone(board, gnd, pcbnew.F_Cu, BOARD, 0)
+    zone(board, gnd, pcbnew.B_Cu, BOARD, 0)
+    zone(board, v12, pcbnew.B_Cu, ((24, 8), (36, 8), (36, 22), (24, 22)), 1)
+    part(board, "J1", (1, 34, 20, v12))
+    add_via(board, v12, 34, 18)
+    add_via(board, gnd, 10, 17)
+    add_via(board, gnd, 30, 17)
+    vias = [t for t in board.GetTracks() if t.GetNetname() == "GND"]
+    layers = extract.copper_layers(board, NativeOptions())
+    extract.mark_plane_layers(board, layers)
+    found = extract.plane_holds(board, {gnd.GetNetCode(): vias}, layers)[gnd.GetNetCode()]
+    return len(found["meets"]) == 2 and not found["held"]
+
+
 def main():
     failures = 0
-    for make in (split_plane, exposed_pad, loose_patch, hangs_on_the_pour, free_to_move):
+    for name, check in (("the board keeps its own fills", check_fills_kept),
+                        ("either side of a two-layer pour is the plane", check_two_layer_plane)):
+        ok = check()
+        print("ok  " if ok else "FAIL", name)
+        failures += not ok
+    for make in (split_plane, exposed_pad, loose_patch, hangs_on_the_pour, hangs_on_a_narrow_neck, hangs_on_two_zones,
+                 hangs_on_a_cut_pour, free_to_move):
         board, plane, scene = make()
         fill(board)
         out = pipeline.run_job(board, NativeOptions(
@@ -168,8 +255,10 @@ def main():
         fill(board)
         apart = board.GetConnectivity().GetUnconnectedCount(True)
         why = [d.get("candidate_rejected") for d in out.failed_detail]
-        # the reason shows the signal did ask for the via's place
-        ok = plane not in out.failed and apart == 1 and why == ["plane_pad_would_lose_its_via"]
+        # the reason shows the signal did ask for the via's place (one that
+        # another pad hangs on is held from the start and never asked for)
+        reason = None if make.__name__.startswith("hangs_on") else "plane_pad_would_lose_its_via"
+        ok = plane not in out.failed and apart == 1 and why == [reason]
         if make is free_to_move:
             ok = not out.failed and apart == 0
         print(f"{'ok  ' if ok else 'FAIL'} {make.__name__}: failed {out.failed}, unconnected {apart}, {why}")
