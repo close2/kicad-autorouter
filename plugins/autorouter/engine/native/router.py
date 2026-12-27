@@ -621,7 +621,7 @@ class Router:
 
     # ---- claims -----------------------------------------------------------
 
-    def _claim(self, path: _Path) -> None:
+    def _claim(self, path: _Path, out_of_order: bool = False) -> None:
         """Make a path's copper an obstacle (and remember what it claimed)."""
         grid, p, net = self.grid, self.p, self.p.nets[path.conn.net]
         rp = path.path
@@ -648,6 +648,7 @@ class Router:
             path.claims[key] = cells
             path.boxes[key] = boxes[grow]
             routed = self.routed[key]
+            fixed_map = self.fixed[key] if out_of_order else None
             spans, loose = parts[grow]
             todo = loose
             if spans:
@@ -661,7 +662,7 @@ class Router:
                             owners[a:b] = array("i", [code]) * n
                             routed[a:b] = array("i", [pid]) * n
                             continue
-                        if first == code or first == BLOCKED:
+                        if not out_of_order and (first == code or first == BLOCKED):
                             continue                       # nothing would change
                     todo.extend(range(a, b))
             for idx in todo:
@@ -678,6 +679,9 @@ class Router:
                     owners[idx] = BLOCKED
                     if not routed[idx]:
                         routed[idx] = path.pid
+                if out_of_order and fixed_map[idx] != BLOCKED and fixed_map[idx] != net.code \
+                        and (not routed[idx] or path.pid < routed[idx]):
+                    routed[idx] = path.pid
         r_hole = rp.via_drill // 2 + p.hole_to_hole + p.max_via_drill // 2
         for x, y in rp.vias:
             path.via_cells += grid.disc_cells(0, x, y, r_hole)
@@ -1313,7 +1317,8 @@ class Router:
                 return True
         return False
 
-    def _undo_rip(self, before: Dict[int, _Path], marks: Tuple[int, int, int], on_path, on_remove) -> None:
+    def _undo_rip(self, before: Dict[int, _Path], marks: Tuple[int, int, int], on_path, on_remove,
+                  before_rips: Optional[dict] = None) -> None:
         """Back to the paths of `before`: a rip-up attempt that cost more
         connections than it won. The paths it added come off, the ones it
         ripped go back where they were (their room is free again)."""
@@ -1326,7 +1331,7 @@ class Router:
         for path in back:
             path.claims, path.via_cells, path.boxes = {}, [], {}
             self.paths[path.pid] = path
-            self._claim(path)
+            self._claim(path, out_of_order=True)
             if path.existing:
                 self.revived.append(path)        # its board items were removed: it is drawn again
             if on_path:
@@ -1334,6 +1339,8 @@ class Router:
         n_restore, n_existing, self.shoved = marks
         del self.restore[n_restore:]
         del self.ripped_existing[n_existing:]
+        if before_rips is not None:
+            self.rips = dict(before_rips)
         for code in {path.conn.net for path in new + back}:
             self._rebuild_union(code)
 
@@ -3361,6 +3368,7 @@ class Router:
                     continue
                 self._remember_conflict(conn, cells, set(blockers))
                 before = dict(self.paths)
+                before_rips = dict(self.rips)
                 marks = (len(self.restore), len(self.ripped_existing), self.shoved)
                 ripped = self._rip(blockers, on_remove)
                 sizes = {c.net: len(self.p.nets[c.net].clusters) for c in [conn] + ripped}
@@ -3382,7 +3390,7 @@ class Router:
                     # reshuffle that costs nothing stays, it may make room).
                     # Scoped repair may not exchange its target for a broken
                     # existing net outside the requested connection set.
-                    self._undo_rip(before, marks, on_path, on_remove)
+                    self._undo_rip(before, marks, on_path, on_remove, before_rips=before_rips)
                     self.undone += 1
                     self.rejected_candidates[(conn.net, min(conn.a, conn.b), max(conn.a, conn.b))] = (
                         "fixed_copper_contacts_would_be_lost" if fixed_loss else
@@ -3649,7 +3657,7 @@ class Router:
             if not self._fits(path):
                 continue
             self.paths[path.pid] = path
-            self._claim(path)
+            self._claim(path, out_of_order=True)
             for a, b in path.joins:
                 if a != b:
                     self.parent[code][self._find(code, a)] = self._find(code, b)
@@ -3662,7 +3670,9 @@ class Router:
             result.failed_detail = [self._why_failed(c, "cancelled" if result.cancelled else "wall_time_limit" if result.wall_capped else
                                                "job_time_limit" if result.timed_out else None) for c in result.failed]
         new_paths = [self.paths[pid] for pid in sorted(self.paths) if not self.paths[pid].existing]
-        revived = {path.pid: path.path for path in self.revived if self.paths.get(path.pid) is path}
+        restored_pids = {rp.pid for rp in restored}
+        revived = {path.pid: path.path for path in self.revived
+                   if self.paths.get(path.pid) is path and path.pid not in restored_pids}
         result.paths = [path.path for path in new_paths] + fanout_paths + stitch_paths + restored + list(revived.values())
         result.paired_pids = {pid for pid, path in self.paths.items() if path.paired}
         result.stitched = len(stitch_paths)

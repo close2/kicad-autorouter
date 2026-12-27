@@ -160,7 +160,11 @@ def weld_junctions(board, items, locked=()) -> dict:
     for t in board.GetTracks():
         if t.GetClass() == "PCB_VIA" and t.GetNetCode() in nets:
             p = t.GetPosition()
-            vias[t.GetNetCode()].append((p.x, p.y, t.GetWidth(pcbnew.F_Cu) / 2))
+            try:
+                via_w = t.GetWidth(pcbnew.F_Cu)
+            except TypeError:
+                via_w = t.GetWidth()
+            vias[t.GetNetCode()].append((p.x, p.y, via_w / 2))
     via_pts = {n: {(x, y) for x, y, _ in lst} for n, lst in vias.items()}
     pads = defaultdict(list)                  # net -> pads, for "end inside a pad"
     pad_pts = defaultdict(set)
@@ -708,6 +712,8 @@ def snap_tiny_joins(board, items, tiny: int = 100_000, reach: int = 100_000) -> 
 
         def unit(a, b):
             d = math.hypot(b[0] - a[0], b[1] - a[1])
+            if d == 0:
+                return (0.0, 0.0)
             return ((b[0] - a[0]) / d, (b[1] - a[1]) / d)
 
         def keeps_way(far, node, x):
@@ -1116,6 +1122,8 @@ def repair_islands(board, items=None, reach: int = 1_500_000, step: int = 50_000
         undone = True
         for it in made:
             board.Remove(it)
+            it.thisown = 0
+            _REMOVED.append(it)
             added_items.remove(it)
     if undone:
         filler.Fill(board.Zones())
